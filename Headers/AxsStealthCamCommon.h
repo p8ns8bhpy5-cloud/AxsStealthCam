@@ -11,8 +11,9 @@ static NSString *const AxsStealthCamNotifyStopVideo    = @"com.axs.stealthcam.st
 static NSString *const AxsStealthCamNotifyCapturePhoto = @"com.axs.stealthcam.capturePhoto";
 static NSString *const AxsStealthCamNotifyToggleAudio  = @"com.axs.stealthcam.toggleAudio";
 static NSString *const AxsStealthCamNotifyStartAudio   = @"com.axs.stealthcam.startAudio";
-static NSString *const AxsStealthCamNotifyStopAudio    = @"com.axs.stealthcam.stopAudio";
-static NSString *const AxsStealthCamNotifyState        = @"com.axs.stealthcam.state";
+static NSString *const AxsStealthCamNotifyStopAudio     = @"com.axs.stealthcam.stopAudio";
+static NSString *const AxsStealthCamNotifyDiagnose      = @"com.axs.stealthcam.diagnose";
+static NSString *const AxsStealthCamNotifyState         = @"com.axs.stealthcam.state";
 
 // 跨进程共享状态文件（CC 模块启动时读取初始状态，主 dylib 状态变化时覆写）。
 static NSString *const AxsStealthCamStatePath = @"/var/mobile/Library/StealthCam.state.plist";

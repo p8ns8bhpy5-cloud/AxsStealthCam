@@ -10,6 +10,7 @@
 static NSString *const axs_stealthcam_notifyCapturePhoto = @"com.axs.stealthcam.capturePhoto";
 static NSString *const axs_stealthcam_notifyToggleVideo   = @"com.axs.stealthcam.toggleVideo";
 static NSString *const axs_stealthcam_notifyToggleAudio    = @"com.axs.stealthcam.toggleAudio";
+static NSString *const axs_stealthcam_notifyDiagnose       = @"com.axs.stealthcam.diagnose";
 
 @interface AxsStealthCamRootListController () <AxsStealthCamSliderCellHandler>
 @end
@@ -131,6 +132,15 @@ static void axs_stealthcam_respringNow(void) {
 
 - (void)axs_stealthcam_toggleAudio:(id)sender {
     [self axs_stealthcam_postDarwinNotification:axs_stealthcam_notifyToggleAudio];
+}
+
+- (void)axs_stealthcam_runDiagnostics:(id)sender {
+    [self axs_stealthcam_postDarwinNotification:axs_stealthcam_notifyDiagnose];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"诊断已执行"
+        message:@"结果已写入 /var/mobile/Library/StealthCam.log\n\n请把该文件发给开发者用于定位问题。"
+        preferredStyle:UIAlertControllerStyleAlert];
+    [alert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 #pragma mark - 维护操作

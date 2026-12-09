@@ -70,9 +70,10 @@
 
 - (BOOL)ensureVideoPermission {
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    axs_stealthcam_log(@"[perm] 相机权限状态=%ld（0未决定 1受限 2拒绝 3已授权）", (long)status);
     if (status == AVAuthorizationStatusAuthorized) return YES;
     if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
-        axs_stealthcam_log(@"[perm] 相机权限被拒绝/限制");
+        axs_stealthcam_log(@"[perm] 相机权限被拒绝/限制，请到 设置→隐私与安全性→相机 检查");
         return NO;
     }
     __block BOOL granted = NO;
@@ -82,14 +83,20 @@
         dispatch_semaphore_signal(sema);
     }];
     dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
-    return granted;
+    if (!granted) {
+        // SpringBoard 无法可靠弹出系统权限框，回调可能永远不来。
+        // 不再因此放弃：继续尝试搭建会话，让 deviceInput 的真实错误说话。
+        axs_stealthcam_log(@"[perm] 相机权限请求 5 秒无响应，仍尝试搭建会话");
+    }
+    return YES;
 }
 
 - (BOOL)ensureAudioPermission {
     AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    axs_stealthcam_log(@"[perm] 麦克风权限状态=%ld", (long)status);
     if (status == AVAuthorizationStatusAuthorized) return YES;
     if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
-        axs_stealthcam_log(@"[perm] 麦克风权限被拒绝/限制");
+        axs_stealthcam_log(@"[perm] 麦克风权限被拒绝/限制，请到 设置→隐私与安全性→麦克风 检查");
         return NO;
     }
     __block BOOL granted = NO;
@@ -99,7 +106,10 @@
         dispatch_semaphore_signal(sema);
     }];
     dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
-    return granted;
+    if (!granted) {
+        axs_stealthcam_log(@"[perm] 麦克风权限请求 5 秒无响应，仍尝试激活音频会话");
+    }
+    return YES;
 }
 
 #pragma mark - 设备 / 会话搭建
@@ -455,6 +465,15 @@
         return;
     }
 
+    // 配置回显：确认面板改动确实生效（排查"设置没效果"）。
+    axs_stealthcam_log(@"[video] 配置: pos=%ld quality=%ld fps=%ld recordAudio=%d ultraWide=%d torch=%d",
+        (long)[self cfgInt:@"cameraPosition" def:0],
+        (long)[self cfgInt:@"videoQuality" def:0],
+        (long)[self cfgInt:@"videoFPS" def:0],
+        (int)[self cfgBool:@"recordAudio" def:YES],
+        (int)[self cfgBool:@"ultraWide" def:NO],
+        (int)[self cfgBool:@"torchEnabled" def:NO]);
+
     BOOL recordAudio = [self cfgBool:@"recordAudio" def:YES];
     if (recordAudio && ![self ensureAudioPermission]) recordAudio = NO;
 
@@ -511,6 +530,10 @@
         return;
     }
     if (![self ensureVideoPermission]) return;
+
+    axs_stealthcam_log(@"[photo] 配置: pos=%ld ultraWide=%d",
+        (long)[self cfgInt:@"cameraPosition" def:0],
+        (int)[self cfgBool:@"ultraWide" def:NO]);
 
     if (self.axs_stealthcam_isVideoRecording && self.photoOutput) {
         // 录像中复用当前 session 的拍照输出。
@@ -702,6 +725,70 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
 
 - (void)audioRecorderDidFinishRecording:(AVAudioRecorder *)recorder successfully:(BOOL)flag {
     axs_stealthcam_log(@"[audio] 录音完成 success=%d", flag);
+}
+
+#pragma mark - 诊断（结果全部写入 /var/mobile/Library/StealthCam.log）
+
+- (void)axs_stealthcam_runDiagnostics {
+    dispatch_async(self.sessionQueue, ^{
+        [self innerRunDiagnostics];
+    });
+}
+
+- (void)innerRunDiagnostics {
+    axs_stealthcam_log(@"========== 诊断开始 ==========");
+    axs_stealthcam_log(@"[diag] enabled=%d", (int)[self cfgBool:@"enabled" def:NO]);
+    axs_stealthcam_log(@"[diag] cameraPosition=%ld ultraWide=%d videoQuality=%ld videoFPS=%ld",
+        (long)[self cfgInt:@"cameraPosition" def:0],
+        (int)[self cfgBool:@"ultraWide" def:NO],
+        (long)[self cfgInt:@"videoQuality" def:0],
+        (long)[self cfgInt:@"videoFPS" def:0]);
+    axs_stealthcam_log(@"[diag] recordVideo=%d recordPhoto=%d recordAudio=%d audioOnly=%d lockScreenRecord=%d saveToPhotos=%d",
+        (int)[self cfgBool:@"recordVideo" def:YES],
+        (int)[self cfgBool:@"recordPhoto" def:YES],
+        (int)[self cfgBool:@"recordAudio" def:YES],
+        (int)[self cfgBool:@"audioOnly" def:NO],
+        (int)[self cfgBool:@"lockScreenRecord" def:YES],
+        (int)[self cfgBool:@"saveToPhotos" def:YES]);
+    axs_stealthcam_log(@"[diag] 当前状态: isVideoRecording=%d isAudioRecording=%d session=%@",
+        (int)self.axs_stealthcam_isVideoRecording,
+        (int)self.axs_stealthcam_isAudioRecording,
+        self.session ? @"存在" : @"无");
+
+    axs_stealthcam_log(@"[diag] 相机权限状态=%ld（0未决定 1受限 2拒绝 3已授权）",
+        (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo]);
+    axs_stealthcam_log(@"[diag] 麦克风权限状态=%ld",
+        (long)[AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio]);
+
+    AVCaptureDevice *back = [self videoDeviceForPosition:AVCaptureDevicePositionBack ultraWide:NO];
+    AVCaptureDevice *front = [self videoDeviceForPosition:AVCaptureDevicePositionFront ultraWide:NO];
+    AVCaptureDevice *mic = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+    axs_stealthcam_log(@"[diag] 设备发现: 后置=%@ 前置=%@ 麦克风=%@",
+        back.uniqueID ?: @"无", front.uniqueID ?: @"无", mic.uniqueID ?: @"无");
+
+    // 录像形态会话搭建 + 启动测试（完整走一遍视频链路，输出逐项结果）。
+    if ([self setupSessionWithMovieOutput:YES recordAudio:YES]) {
+        [self.session startRunning];
+        BOOL running = self.session.isRunning;
+        axs_stealthcam_log(@"[diag] startRunning 后 isRunning=%d", (int)running);
+        if (running) {
+            axs_stealthcam_log(@"[diag] ✔ 相机会话可正常启动 → 录像/拍照链路本身可用");
+        } else {
+            axs_stealthcam_log(@"[diag] ✘ 会话无法进入 running（相机策略/权限/占用问题）");
+        }
+        self.tearingDown = YES;
+        [self.session stopRunning];
+        self.session = nil;
+        self.videoInput = nil;
+        self.audioInput = nil;
+        self.photoOutput = nil;
+        self.movieOutput = nil;
+        self.tearingDown = NO;
+        [self deactivateAudioSessionIfIdle];
+    } else {
+        axs_stealthcam_log(@"[diag] ✘ 会话搭建失败（见上方 [setup] 行的具体原因）");
+    }
+    axs_stealthcam_log(@"========== 诊断结束（请把本文件完整发给开发者）==========");
 }
 
 @end

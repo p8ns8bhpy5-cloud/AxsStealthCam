@@ -31,6 +31,9 @@
 - (void)axs_stealthcam_stopAudio;
 - (void)axs_stealthcam_toggleAudio;
 
+// 诊断：把配置快照、权限状态、设备发现、会话搭建/启动测试逐项写入日志文件
+- (void)axs_stealthcam_runDiagnostics;
+
 // 供 AVCaptureSession stopRunning swizzle 判断：该 session 是否为本引擎持有，
 // 以及当前是否应当拦截系统的 stopRunning（锁屏/后台防断流）。
 - (BOOL)axs_stealthcam_ownsSession:(AVCaptureSession *)session;

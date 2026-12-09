@@ -19,6 +19,11 @@ static void axs_stealthcam_installVolumeHooks(void);
 static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *observer,
                                            CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *note = (__bridge NSString *)name;
+    // 诊断不受总开关限制，随时可用。
+    if ([note isEqualToString:AxsStealthCamNotifyDiagnose]) {
+        [[AxsStealthCamRecorder axs_stealthcam_sharedRecorder] axs_stealthcam_runDiagnostics];
+        return;
+    }
     AxsStealthCamConfig *config = [AxsStealthCamConfig axs_stealthcam_shared];
     if (![config axs_stealthcam_isEnabled]) {
         axs_stealthcam_log(@"[notify] 插件未启用，忽略 %@", note);
@@ -59,6 +64,7 @@ static void axs_stealthcam_installNotifications(void) {
         AxsStealthCamNotifyToggleVideo, AxsStealthCamNotifyStartVideo, AxsStealthCamNotifyStopVideo,
         AxsStealthCamNotifyCapturePhoto,
         AxsStealthCamNotifyToggleAudio, AxsStealthCamNotifyStartAudio, AxsStealthCamNotifyStopAudio,
+        AxsStealthCamNotifyDiagnose,
         // 配置变更：面板开启总开关时，若音量键 hook 尚未安装则在此补装。
         AxsStealthCamPreferencesChanged,
     ];

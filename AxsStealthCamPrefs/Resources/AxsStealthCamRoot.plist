@@ -316,6 +316,14 @@
 			<key>action</key>
 			<string>axs_stealthcam_toggleAudio:</string>
 		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>运行诊断（结果写入日志）</string>
+			<key>action</key>
+			<string>axs_stealthcam_runDiagnostics:</string>
+		</dict>
 
 		<dict>
 			<key>cell</key>
