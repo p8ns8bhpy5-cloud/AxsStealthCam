@@ -2,11 +2,34 @@
 #import "AxsStealthCamPreferences.h"
 #import <Preferences/PSSpecifier.h>
 #import <UIKit/UIKit.h>
-#import <stdlib.h>
+#import <dlfcn.h>
 #import "AxsStealthCamSliderCell.h"
 
 @interface AxsStealthCamRootListController () <AxsStealthCamSliderCellHandler>
 @end
+
+// iOS SDK 将 system() 标记为 unavailable，且不同越狱环境的 killall 位置不同，
+// 因此全部运行时解析，编译期不直接引用 system / 私有重启接口，避免编译失败。
+static void axs_stealthcam_respringNow(void) {
+    typedef int (*axs_system_fn)(const char *);
+    axs_system_fn systemFn = (axs_system_fn)dlsym(RTLD_DEFAULT, "system");
+    if (systemFn) {
+        // 短路链：先找 PATH 中的 killall，再试 rootless/roothide 与系统绝对路径，
+        // 用 || 保证只在第一个可用时执行一次，避免重复 kill 到重启中的 SpringBoard。
+        int rc = systemFn("killall SpringBoard 2>/dev/null || "
+                          "/var/jb/usr/bin/killall SpringBoard 2>/dev/null || "
+                          "/usr/bin/killall SpringBoard 2>/dev/null");
+        if (rc == 0) return;
+    }
+    // 兜底：SpringBoardServices 私有重启接口（系统提供且可加载时）。
+    void *sbs = dlopen("/System/Library/PrivateFrameworks/SpringBoardServices.framework/SpringBoardServices",
+                       RTLD_NOW);
+    if (sbs) {
+        typedef void (*axs_relaunch_fn)(void);
+        axs_relaunch_fn relaunch = (axs_relaunch_fn)dlsym(sbs, "SBSRelaunchSpringBoard");
+        if (relaunch) relaunch();
+    }
+}
 
 @implementation AxsStealthCamRootListController
 
@@ -118,7 +141,7 @@
     [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [alert addAction:[UIAlertAction actionWithTitle:@"注销" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-            system("killall SpringBoard");
+            axs_stealthcam_respringNow();
         });
     }]];
     [self presentViewController:alert animated:YES completion:nil];
