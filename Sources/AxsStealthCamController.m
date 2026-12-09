@@ -63,7 +63,7 @@ static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *
                           [note isEqualToString:AxsStealthCamNotifyStartVideo] ||
                           [note isEqualToString:AxsStealthCamNotifyStopVideo];
     if (isVideoTrigger) {
-        if (![AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
+        if (![[AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
             axs_stealthcam_log(@"[notify] 插件未启用，忽略 %@", note);
             return;
         }
@@ -96,7 +96,7 @@ static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *
         axs_stealthcam_log(@"[notify] 采集请求 %@ 到达 SpringBoard（UI 角色），忽略", note);
         return;
     }
-    if (![AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
+    if (![[AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
         axs_stealthcam_log(@"[notify] 插件未启用，忽略 %@", note);
         return;
     }
