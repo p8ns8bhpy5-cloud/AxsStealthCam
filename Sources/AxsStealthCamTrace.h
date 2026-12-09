@@ -5,8 +5,18 @@
 // 统一文件日志：/var/mobile/Library/StealthCam.log
 // 真机排查注入、权限、session 搭建、落盘、CC 通知时使用。
 // 每个 import 本头的 .m 各自持有一份 static inline 副本，不会产生重复符号。
+// 写入走进程内串行队列，避免多线程并发写导致的行交错（此前出现 success=1 串行进别的行）。
 
 static NSString *const AxsStealthCamLogPath = @"/var/mobile/Library/StealthCam.log";
+
+static inline dispatch_queue_t axs_stealthcam_logQueue(void) {
+    static dispatch_queue_t queue;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        queue = dispatch_queue_create("com.axs.stealthcam.log", DISPATCH_QUEUE_SERIAL);
+    });
+    return queue;
+}
 
 static inline void axs_stealthcam_log(NSString *format, ...) {
     if (!format.length) return;
@@ -16,16 +26,18 @@ static inline void axs_stealthcam_log(NSString *format, ...) {
     va_end(ap);
 
     NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date].description, message];
-    NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
-    NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:AxsStealthCamLogPath];
-    if (!handle) {
-        [data writeToFile:AxsStealthCamLogPath atomically:NO];
-        return;
-    }
-    @try {
-        [handle seekToEndOfFile];
-        [handle writeData:data];
-    } @catch (__unused NSException *e) {
-    }
-    [handle closeFile];
+    dispatch_async(axs_stealthcam_logQueue(), ^{
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:AxsStealthCamLogPath];
+        if (!handle) {
+            [data writeToFile:AxsStealthCamLogPath atomically:NO];
+            return;
+        }
+        @try {
+            [handle seekToEndOfFile];
+            [handle writeData:data];
+        } @catch (__unused NSException *e) {
+        }
+        [handle closeFile];
+    });
 }

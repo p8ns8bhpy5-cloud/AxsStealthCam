@@ -240,7 +240,7 @@ static void axs_stealthcam_installVolumeHooks(void) {
             } @catch (NSException *e) {
                 axs_stealthcam_log(@"[install] 音量键挂接段异常: %@", e.reason);
             }
-            axs_stealthcam_log(@"[install] 隐拍相机已注入 SpringBoard（v6 加固版，延迟安装）");
+            axs_stealthcam_log(@"[install] 隐拍相机已注入 SpringBoard（v8，错误捕获+降级矩阵）");
         }
     });
 }

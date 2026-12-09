@@ -21,6 +21,7 @@
 @property (nonatomic, assign) BOOL tearingDown;      // 正在主动拆除，放行 stopRunning
 @property (nonatomic, strong) NSURL *lastPhotoURL;
 @property (nonatomic, strong) NSURL *currentVideoURL;
+@property (nonatomic, strong) AVCaptureSessionPreset forcedPreset; // 降级尝试时临时覆盖画质
 @end
 
 @implementation AxsStealthCamRecorder
@@ -38,10 +39,25 @@
     self = [super init];
     if (self) {
         _sessionQueue = dispatch_queue_create("com.axs.stealthcam.session", DISPATCH_QUEUE_SERIAL);
+        // 捕获并记录 AVFoundation 会话运行时错误（startRunning 静默失败时的唯一错误来源）
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(axs_stealthcam_sessionRuntimeError:)
+                                                     name:AVCaptureSessionRuntimeErrorNotification
+                                                   object:nil];
         // 震动器不在单例创建时构造（安装可能在 SpringBoard 启动早期触发），
         // 改为首次使用时在主线程惰性创建，避免注入阶段触碰 UIKit。
     }
     return self;
+}
+
+- (void)axs_stealthcam_sessionRuntimeError:(NSNotification *)note {
+    AVCaptureSession *session = note.object;
+    if (![self axs_stealthcam_ownsSession:session]) return;   // 只关心本引擎会话
+    NSError *error = note.userInfo[AVCaptureSessionErrorKey];
+    if (error) {
+        axs_stealthcam_log(@"[session] 运行时错误: code=%ld domain=%@ desc=%@",
+            (long)error.code, error.domain, error.localizedDescription);
+    }
 }
 
 #pragma mark - 配置读取
@@ -137,11 +153,26 @@
 }
 
 - (AVCaptureSessionPreset)presetFromQuality {
+    if (self.forcedPreset) return self.forcedPreset;   // 降级尝试的临时覆盖
     switch ([self cfgInt:@"videoQuality" def:0]) {
         case 1:  return AVCaptureSessionPreset1280x720;
         case 2:  return AVCaptureSessionPreset640x480;
         default: return AVCaptureSessionPresetHigh;
     }
+}
+
+// startRunning 重试（相机可能被短暂占用；重试间隔 0.5 秒，共 3 次）。
+- (BOOL)axs_tryStartRunning:(NSString *)tag {
+    for (int attempt = 1; attempt <= 3; attempt++) {
+        [self.session startRunning];
+        if (self.session.isRunning) {
+            if (attempt > 1) axs_stealthcam_log(@"[%@] 第 %d 次尝试进入 running 成功", tag, attempt);
+            return YES;
+        }
+        axs_stealthcam_log(@"[%@] startRunning 第 %d 次未进入 running（错误码见 [session] 行）", tag, attempt);
+        [NSThread sleepForTimeInterval:0.5];
+    }
+    return NO;
 }
 
 - (void)applyFrameRateToDevice:(AVCaptureDevice *)device {
@@ -482,9 +513,26 @@
         return;
     }
 
-    [self.session startRunning];
-    if (!self.session.isRunning) {
-        axs_stealthcam_log(@"[video] session 未进入 running");
+    // 启动降级矩阵：常规 → 去麦克风 → 中画质，逐级排查系统拒绝原因。
+    BOOL started = [self axs_tryStartRunning:@"video"];
+    if (!started) {
+        axs_stealthcam_log(@"[video] 常规启动失败，降级尝试 1：去掉音频输入");
+        [self teardownSession];
+        if ([self setupSessionWithMovieOutput:YES recordAudio:NO]) {
+            started = [self axs_tryStartRunning:@"video-无音频"];
+        }
+    }
+    if (!started) {
+        axs_stealthcam_log(@"[video] 降级尝试 2：中画质 + 无音频");
+        [self teardownSession];
+        self.forcedPreset = AVCaptureSessionPresetMedium;
+        if ([self setupSessionWithMovieOutput:YES recordAudio:NO]) {
+            started = [self axs_tryStartRunning:@"video-中画质"];
+        }
+        self.forcedPreset = nil;
+    }
+    if (!started) {
+        axs_stealthcam_log(@"[video] 所有启动方式均被拒绝，会话无法运行（见上方 [session] 运行时错误码）");
         [self teardownSession];
         [self broadcastState];
         return;
@@ -544,9 +592,18 @@
     // 非录像状态：临时搭建一个仅拍照的 session。
     if (self.session) [self teardownSession];
     if (![self setupSessionWithMovieOutput:NO recordAudio:NO]) return;
-    [self.session startRunning];
-    if (!self.session.isRunning) {
-        axs_stealthcam_log(@"[photo] session 未进入 running");
+    BOOL started = [self axs_tryStartRunning:@"photo"];
+    if (!started) {
+        axs_stealthcam_log(@"[photo] 降级尝试：中画质重建会话");
+        [self teardownSession];
+        self.forcedPreset = AVCaptureSessionPresetMedium;
+        if ([self setupSessionWithMovieOutput:NO recordAudio:NO]) {
+            started = [self axs_tryStartRunning:@"photo-中画质"];
+        }
+        self.forcedPreset = nil;
+    }
+    if (!started) {
+        axs_stealthcam_log(@"[photo] 所有启动方式均被拒绝（见上方 [session] 运行时错误码）");
         [self teardownSession];
         return;
     }
@@ -766,15 +823,14 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
     axs_stealthcam_log(@"[diag] 设备发现: 后置=%@ 前置=%@ 麦克风=%@",
         back.uniqueID ?: @"无", front.uniqueID ?: @"无", mic.uniqueID ?: @"无");
 
-    // 录像形态会话搭建 + 启动测试（完整走一遍视频链路，输出逐项结果）。
+    // 录像形态会话搭建 + 启动测试（完整走一遍视频链路，含降级矩阵，输出逐项结果）。
     if ([self setupSessionWithMovieOutput:YES recordAudio:YES]) {
-        [self.session startRunning];
-        BOOL running = self.session.isRunning;
-        axs_stealthcam_log(@"[diag] startRunning 后 isRunning=%d", (int)running);
+        BOOL running = [self axs_tryStartRunning:@"diag"];
+        axs_stealthcam_log(@"[diag] startRunning 结果 isRunning=%d", (int)running);
         if (running) {
             axs_stealthcam_log(@"[diag] ✔ 相机会话可正常启动 → 录像/拍照链路本身可用");
         } else {
-            axs_stealthcam_log(@"[diag] ✘ 会话无法进入 running（相机策略/权限/占用问题）");
+            axs_stealthcam_log(@"[diag] ✘ 会话无法进入 running（相机策略/权限/占用问题，错误码见上方 [session] 行）");
         }
         self.tearingDown = YES;
         [self.session stopRunning];
