@@ -1,10 +1,13 @@
 // =============================================================================
 //  AxsStealthCamMain.xm — 隐拍相机（SpringBoard 注入，rootless / roothide）
 //
-//  本文件只使用 Logos 的 %ctor（构造函数），不使用 %hook。所有方法替换都在
-//  Controller 内通过 Objective-C runtime 完成，因此 dylib 不引用
-//  MSHookMessageEx、不链接 CydiaSubstrate，可在 NathanLR + ElleKit（进程内
-//  仅有 libellekit、只从 /var/jb/usr/lib/TweakInject 加载）正常注入。
+//  加固版注入策略（对标成熟后台拍摄插件的通用架构，代码原创）：
+//  - %ctor 只做一件事：把安装动作调度到 SpringBoard 启动完成之后的后台队列，
+//    绝不在 dyld 加载瞬间做 runtime swizzle / UIKit 对象创建。
+//  - 所有 hook 步骤由 Controller 分段执行、逐段 @try 容错，任一段失败只丢
+//    该段功能并写日志，不影响 SpringBoard 继续启动。
+//  - 本文件只使用 Logos 的 %ctor，不使用 %hook；dylib 不引用 MSHookMessageEx、
+//    不链接 CydiaSubstrate，可在 NathanLR + ElleKit 正常注入。
 // =============================================================================
 
 #import <UIKit/UIKit.h>
@@ -12,6 +15,9 @@
 
 %ctor {
     @autoreleasepool {
-        [AxsStealthCamController axs_stealthcam_install];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            [AxsStealthCamController axs_stealthcam_install];
+        });
     }
 }

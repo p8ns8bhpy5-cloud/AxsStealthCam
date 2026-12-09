@@ -38,8 +38,8 @@
     self = [super init];
     if (self) {
         _sessionQueue = dispatch_queue_create("com.axs.stealthcam.session", DISPATCH_QUEUE_SERIAL);
-        _feedbackGenerator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
-        [_feedbackGenerator prepare];
+        // 震动器不在单例创建时构造（安装可能在 SpringBoard 启动早期触发），
+        // 改为首次使用时在主线程惰性创建，避免注入阶段触碰 UIKit。
     }
     return self;
 }
@@ -403,8 +403,11 @@
 - (void)fireHaptic {
     if (![self cfgBool:@"hapticFeedback" def:YES]) return;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self.feedbackGenerator impactOccurred];
+        if (!self.feedbackGenerator) {
+            self.feedbackGenerator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+        }
         [self.feedbackGenerator prepare];
+        [self.feedbackGenerator impactOccurred];
     });
 }
 

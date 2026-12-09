@@ -1,5 +1,6 @@
 #import "AxsStealthCamController.h"
 #import "AxsStealthCamConfig.h"
+#import "AxsStealthCamPreferences.h"
 #import "AxsStealthCamRecorder.h"
 #import "AxsStealthCamGestureHandler.h"
 #import "AxsStealthCamTrace.h"
@@ -10,6 +11,10 @@
 // =============================================================================
 //  Darwin 通知外部触发通道（控制中心 CC 模块 / Activator / 命令行 notify）
 // =============================================================================
+
+// 音量键 hook 的安装函数在下方定义；通知回调先用到，先给前向声明。
+static BOOL axs_stealthcam_volumeHooksInstalled(void);
+static void axs_stealthcam_installVolumeHooks(void);
 
 static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *observer,
                                            CFStringRef name, const void *object, CFDictionaryRef info) {
@@ -35,6 +40,16 @@ static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *
         [recorder axs_stealthcam_startAudio];
     } else if ([note isEqualToString:AxsStealthCamNotifyStopAudio]) {
         [recorder axs_stealthcam_stopAudio];
+    } else if ([note isEqualToString:AxsStealthCamPreferencesChanged]) {
+        // 面板刚开启总开关且音量键 hook 还没装：此时 SpringBoard 已完全启动，
+        // 补装音量键 hook 是安全的（分段容错，失败只影响手势）。
+        if (!axs_stealthcam_volumeHooksInstalled()) {
+            @try {
+                axs_stealthcam_installVolumeHooks();
+            } @catch (NSException *e) {
+                axs_stealthcam_log(@"[hook] 补装音量键 hook 异常: %@", e.reason);
+            }
+        }
     }
 }
 
@@ -44,6 +59,8 @@ static void axs_stealthcam_installNotifications(void) {
         AxsStealthCamNotifyToggleVideo, AxsStealthCamNotifyStartVideo, AxsStealthCamNotifyStopVideo,
         AxsStealthCamNotifyCapturePhoto,
         AxsStealthCamNotifyToggleAudio, AxsStealthCamNotifyStartAudio, AxsStealthCamNotifyStopAudio,
+        // 配置变更：面板开启总开关时，若音量键 hook 尚未安装则在此补装。
+        AxsStealthCamPreferencesChanged,
     ];
     for (NSString *name in names) {
         CFNotificationCenterAddObserver(center, NULL, axs_stealthcam_notifyObserver,
@@ -150,7 +167,21 @@ static void axs_stealthcam_volumeBridge(id self, SEL _cmd, id arg) {
     }
 }
 
+static BOOL axs_stealthcam_volumeHookInstalled = NO;
+
+static BOOL axs_stealthcam_volumeHooksInstalled(void) {
+    return axs_stealthcam_volumeHookInstalled;
+}
+
 static void axs_stealthcam_installVolumeHooks(void) {
+    if (axs_stealthcam_volumeHookInstalled) return;   // 幂等：只装一次
+    // 总开关未开启时不挂任何钩子；面板开启后会通过 preferences-changed 补装。
+    // 注意：这里直接读偏好文件最新值而非 Config 快照，避免通知到达早于快照重载的竞态。
+    BOOL enabled = [axs_stealthcam_readPreferences()[@"enabled"] boolValue];
+    if (!enabled) {
+        axs_stealthcam_log(@"[hook] 插件未启用，暂不安装音量键 hook");
+        return;
+    }
     Class springBoard = NSClassFromString(@"SpringBoard");
     if (!springBoard) {
         axs_stealthcam_log(@"[hook] 未找到 SpringBoard 类，跳过音量键挂接");
@@ -174,6 +205,7 @@ static void axs_stealthcam_installVolumeHooks(void) {
         [hit addObject:selName];
     }];
 
+    axs_stealthcam_volumeHookInstalled = YES;
     axs_stealthcam_log(@"[hook] 音量键命中: %@", hit);
     axs_stealthcam_log(@"[hook] 音量键未命中: %@", miss);
 }
@@ -184,12 +216,25 @@ static void axs_stealthcam_installVolumeHooks(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         @autoreleasepool {
-            [AxsStealthCamConfig axs_stealthcam_shared];
-            [AxsStealthCamRecorder axs_stealthcam_sharedRecorder];
-            axs_stealthcam_installNotifications();
-            axs_stealthcam_installStopRunningHook();
-            axs_stealthcam_installVolumeHooks();
-            axs_stealthcam_log(@"[install] 隐拍相机已注入 SpringBoard（v5.2.0）");
+            // 分段容错安装（由 Main.xm 调度到 SpringBoard 启动 8 秒后的后台队列执行）：
+            // 任一段抛异常只丢该段功能并写日志，绝不影响 SpringBoard 启动。
+            @try {
+                [AxsStealthCamConfig axs_stealthcam_shared];
+                axs_stealthcam_installNotifications();
+            } @catch (NSException *e) {
+                axs_stealthcam_log(@"[install] 通知注册段异常: %@", e.reason);
+            }
+            @try {
+                axs_stealthcam_installStopRunningHook();
+            } @catch (NSException *e) {
+                axs_stealthcam_log(@"[install] stopRunning 挂接段异常: %@", e.reason);
+            }
+            @try {
+                axs_stealthcam_installVolumeHooks();
+            } @catch (NSException *e) {
+                axs_stealthcam_log(@"[install] 音量键挂接段异常: %@", e.reason);
+            }
+            axs_stealthcam_log(@"[install] 隐拍相机已注入 SpringBoard（v6 加固版，延迟安装）");
         }
     });
 }
