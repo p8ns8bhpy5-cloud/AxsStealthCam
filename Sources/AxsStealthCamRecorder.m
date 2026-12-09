@@ -535,6 +535,15 @@
     }
     [self.photoOutput capturePhotoWithSettings:settings delegate:self];
     axs_stealthcam_log(@"[photo] 触发拍照: %@", self.lastPhotoURL.path);
+    // 兜底：若 delegate 因异常始终不回调，10 秒后强制拆除临时会话，避免相机被长期占用。
+    if (self.photoTemporary) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), self.sessionQueue, ^{
+            if (self.photoTemporary && self.session) {
+                axs_stealthcam_log(@"[photo] 拍照回调超时，强制拆除临时会话");
+                [self teardownSession];
+            }
+        });
+    }
 }
 
 #pragma mark - 纯录音
@@ -627,6 +636,12 @@ didFinishProcessingPhoto:(AVCapturePhoto *)photo
                 error:(NSError *)error {
     if (error) {
         axs_stealthcam_log(@"[photo] 拍照失败: %@", error.localizedDescription);
+        // 临时拍照会话失败时也要拆除，否则相机持续占用、指示灯常亮。
+        if (self.photoTemporary) {
+            dispatch_async(self.sessionQueue, ^{
+                [self teardownSession];
+            });
+        }
         return;
     }
     NSData *data = [photo fileDataRepresentation];
