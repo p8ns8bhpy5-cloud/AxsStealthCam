@@ -7,9 +7,8 @@
 
 // Prefs 是独立 bundle、不链接主 dylib；以下通知名必须与
 // Headers/AxsStealthCamCommon.h 中的常量保持完全一致（跨进程 Darwin 通知）。
-static NSString *const axs_stealthcam_notifyCapturePhoto = @"com.axs.stealthcam.capturePhoto";
+// v9 专注录像：仅保留录像与诊断两个触发入口。
 static NSString *const axs_stealthcam_notifyToggleVideo   = @"com.axs.stealthcam.toggleVideo";
-static NSString *const axs_stealthcam_notifyToggleAudio    = @"com.axs.stealthcam.toggleAudio";
 static NSString *const axs_stealthcam_notifyDiagnose       = @"com.axs.stealthcam.diagnose";
 
 @interface AxsStealthCamRootListController () <AxsStealthCamSliderCellHandler>
@@ -115,23 +114,15 @@ static void axs_stealthcam_respringNow(void) {
     [self axs_stealthcam_openURL:[NSURL URLWithString:@"mqqapi://card/show_pslcard?src_type=internal&version=1&uin=678055716&card_type=group&source=qrcode"] fallback:nil];
 }
 
-#pragma mark - 测试与触发（Darwin 通知 → SpringBoard 主 dylib）
+#pragma mark - 测试与触发（Darwin 通知 → 采集执行器 mediaserverd）
 
 - (void)axs_stealthcam_postDarwinNotification:(NSString *)name {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
         (__bridge CFStringRef)name, NULL, NULL, YES);
 }
 
-- (void)axs_stealthcam_capturePhoto:(id)sender {
-    [self axs_stealthcam_postDarwinNotification:axs_stealthcam_notifyCapturePhoto];
-}
-
 - (void)axs_stealthcam_toggleVideo:(id)sender {
     [self axs_stealthcam_postDarwinNotification:axs_stealthcam_notifyToggleVideo];
-}
-
-- (void)axs_stealthcam_toggleAudio:(id)sender {
-    [self axs_stealthcam_postDarwinNotification:axs_stealthcam_notifyToggleAudio];
 }
 
 - (void)axs_stealthcam_runDiagnostics:(id)sender {

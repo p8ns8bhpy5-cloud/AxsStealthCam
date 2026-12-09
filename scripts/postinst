@@ -1,0 +1,16 @@
+#!/bin/sh
+# AxsStealthCam v9 安装后脚本：
+# 采集执行器已迁移到 mediaserverd / cameracaptured 守护进程，
+# 安装/升级后必须重启这些进程才能加载新 dylib（SpringBoard 一并注销刷新 UI）。
+# 使用 killall -9 确保 launchd 立即拉起新进程。
+for p in mediaserverd cameracaptured; do
+    killall -9 "$p" 2>/dev/null \
+        || /var/jb/usr/bin/killall -9 "$p" 2>/dev/null \
+        || /usr/bin/killall -9 "$p" 2>/dev/null \
+        || true
+done
+killall SpringBoard 2>/dev/null \
+    || /var/jb/usr/bin/killall SpringBoard 2>/dev/null \
+    || /usr/bin/killall SpringBoard 2>/dev/null \
+    || true
+exit 0

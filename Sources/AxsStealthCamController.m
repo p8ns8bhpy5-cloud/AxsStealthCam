@@ -16,16 +16,47 @@
 static BOOL axs_stealthcam_volumeHooksInstalled(void);
 static void axs_stealthcam_installVolumeHooks(void);
 
+// 进程角色判定：SpringBoard 进程含有 SpringBoard 类；mediaserverd /
+// cameracaptured 守护进程没有。录像必须在采集执行器（守护进程）里跑，
+// SpringBoard 侧的相机会话会被 iOS 17 静默拒绝（v7/v8 真机日志实证）。
+static BOOL axs_stealthcam_isCaptureExecutor(void) {
+    return NSClassFromString(@"SpringBoard") == nil;
+}
+
 static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *observer,
                                            CFStringRef name, const void *object, CFDictionaryRef info) {
     NSString *note = (__bridge NSString *)name;
-    // 诊断不受总开关限制，随时可用。
+    BOOL executor = axs_stealthcam_isCaptureExecutor();
+
+    // 诊断由采集执行器执行；SpringBoard 侧只留提示，避免在 UI 进程里再起会话。
     if ([note isEqualToString:AxsStealthCamNotifyDiagnose]) {
-        [[AxsStealthCamRecorder axs_stealthcam_sharedRecorder] axs_stealthcam_runDiagnostics];
+        if (executor) {
+            [[AxsStealthCamRecorder axs_stealthcam_sharedRecorder] axs_stealthcam_runDiagnostics];
+        } else {
+            axs_stealthcam_log(@"[notify] 诊断请求到达 SpringBoard（UI 角色），由 mediaserverd 执行");
+        }
         return;
     }
-    AxsStealthCamConfig *config = [AxsStealthCamConfig axs_stealthcam_shared];
-    if (![config axs_stealthcam_isEnabled]) {
+
+    // 配置变更：仅 SpringBoard 关心（音量键补装逻辑）。
+    if ([note isEqualToString:AxsStealthCamPreferencesChanged]) {
+        if (executor) return;
+        if (!axs_stealthcam_volumeHooksInstalled()) {
+            @try {
+                axs_stealthcam_installVolumeHooks();
+            } @catch (NSException *e) {
+                axs_stealthcam_log(@"[hook] 补装音量键 hook 异常: %@", e.reason);
+            }
+        }
+        return;
+    }
+
+    // 其余均为采集触发请求：只有采集执行器有权执行。
+    if (!executor) {
+        axs_stealthcam_log(@"[notify] 采集请求 %@ 到达 SpringBoard（UI 角色），忽略——录像由 mediaserverd 执行", note);
+        return;
+    }
+    if (![AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
         axs_stealthcam_log(@"[notify] 插件未启用，忽略 %@", note);
         return;
     }
@@ -45,16 +76,6 @@ static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *
         [recorder axs_stealthcam_startAudio];
     } else if ([note isEqualToString:AxsStealthCamNotifyStopAudio]) {
         [recorder axs_stealthcam_stopAudio];
-    } else if ([note isEqualToString:AxsStealthCamPreferencesChanged]) {
-        // 面板刚开启总开关且音量键 hook 还没装：此时 SpringBoard 已完全启动，
-        // 补装音量键 hook 是安全的（分段容错，失败只影响手势）。
-        if (!axs_stealthcam_volumeHooksInstalled()) {
-            @try {
-                axs_stealthcam_installVolumeHooks();
-            } @catch (NSException *e) {
-                axs_stealthcam_log(@"[hook] 补装音量键 hook 异常: %@", e.reason);
-            }
-        }
     }
 }
 
@@ -240,7 +261,9 @@ static void axs_stealthcam_installVolumeHooks(void) {
             } @catch (NSException *e) {
                 axs_stealthcam_log(@"[install] 音量键挂接段异常: %@", e.reason);
             }
-            axs_stealthcam_log(@"[install] 隐拍相机已注入 SpringBoard（v8，错误捕获+降级矩阵）");
+            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v9，录像专用，采集执行器=mediaserverd，角色=%@）",
+                axs_stealthcam_isCaptureExecutor() ? @"采集守护进程" : @"SpringBoard",
+                axs_stealthcam_isCaptureExecutor() ? @"执行器" : @"UI");
         }
     });
 }

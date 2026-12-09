@@ -42,7 +42,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
-			<string>拍摄内容</string>
+			<string>录制内容（v9 专注录像）</string>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -60,18 +60,6 @@
 			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
-			<string>允许拍照</string>
-			<key>key</key>
-			<string>recordPhoto</string>
-			<key>defaults</key>
-			<string>com.axs.stealthcam</string>
-			<key>default</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
 			<string>录像时同时录音</string>
 			<key>key</key>
 			<string>recordAudio</string>
@@ -79,18 +67,6 @@
 			<string>com.axs.stealthcam</string>
 			<key>default</key>
 			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>label</key>
-			<string>手势仅录音（不录像）</string>
-			<key>key</key>
-			<string>audioOnly</string>
-			<key>defaults</key>
-			<string>com.axs.stealthcam</string>
-			<key>default</key>
-			<false/>
 		</dict>
 		<dict>
 			<key>cell</key>
@@ -274,47 +250,6 @@
 		</dict>
 		<dict>
 			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>label</key>
-			<string>音量键手势（v8 暂未生效，可用下方按钮）</string>
-			<key>key</key>
-			<string>gesture</string>
-			<key>defaults</key>
-			<string>com.axs.stealthcam</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>items</key>
-			<array>
-				<dict>
-					<key>title</key>
-					<string>双击音量下</string>
-					<key>value</key>
-					<integer>0</integer>
-				</dict>
-				<dict>
-					<key>title</key>
-					<string>长按音量下</string>
-					<key>value</key>
-					<integer>1</integer>
-				</dict>
-				<dict>
-					<key>title</key>
-					<string>双击音量上</string>
-					<key>value</key>
-					<integer>2</integer>
-				</dict>
-				<dict>
-					<key>title</key>
-					<string>音量上 + 下同按</string>
-					<key>value</key>
-					<integer>3</integer>
-				</dict>
-			</array>
-		</dict>
-		<dict>
-			<key>cell</key>
 			<string>PSSwitchCell</string>
 			<key>label</key>
 			<string>锁屏/后台保持录制</string>
@@ -336,25 +271,9 @@
 			<key>cell</key>
 			<string>PSButtonCell</string>
 			<key>label</key>
-			<string>立即拍照</string>
-			<key>action</key>
-			<string>axs_stealthcam_capturePhoto:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
 			<string>切换录像（开始 / 停止）</string>
 			<key>action</key>
 			<string>axs_stealthcam_toggleVideo:</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>切换录音（开始 / 停止）</string>
-			<key>action</key>
-			<string>axs_stealthcam_toggleAudio:</string>
 		</dict>
 		<dict>
 			<key>cell</key>

@@ -8,6 +8,14 @@
 		<array>
 			<string>com.apple.springboard</string>
 		</array>
+		<key>Executables</key>
+		<array>
+			<!-- 采集执行器：iOS 17 相机流水线在 mediaserverd（iOS 26+ 为 cameracaptured），
+			     SpringBoard 进程发起的 AVCaptureSession 会被系统静默拒绝（实测日志），
+			     录像必须在守护进程内执行。 -->
+			<string>mediaserverd</string>
+			<string>cameracaptured</string>
+		</array>
 	</dict>
 </dict>
 </plist>

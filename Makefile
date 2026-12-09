@@ -19,5 +19,6 @@ AxsStealthCam_LDFLAGS = -undefined dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
-SUBPROJECTS += AxsStealthCamPrefs AxsStealthCamCCVideo AxsStealthCamCCAudio AxsStealthCamCCPhoto
+# v9 专注录像：仅保留录像 CC 模块（拍照/录音模块已移除）。
+SUBPROJECTS += AxsStealthCamPrefs AxsStealthCamCCVideo
 include $(THEOS_MAKE_PATH)/aggregate.mk

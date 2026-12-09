@@ -26,6 +26,7 @@ lzma 已在目标设备验证可安装），仅解析 ar、解压 tar、迁移�
 
 import sys
 import io
+import os
 import gzip
 import lzma
 import tarfile
@@ -40,6 +41,16 @@ TWEAK_DIR = "var/jb/usr/lib/TweakInject/"
 ENSURE_DIRS = [
     TWEAK_DIR,
 ]
+
+# 安装后脚本：强制注入到 control.tar（./postinst，root:root 0755）。
+# 不依赖 Theos 对 layout/DEBIAN 的处理行为，保证 mediaserverd 重启逻辑一定生效。
+POSTINST_NAME = "./postinst"
+
+
+def _load_postinst_bytes() -> bytes:
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "postinst")
+    with open(path, "rb") as f:
+        return f.read()
 
 
 def parse_ar(data: bytes):
@@ -118,6 +129,10 @@ def rewrite_tar(body: bytes, name: str):
                         new_name = TWEAK_DIR + base
                         member.name = new_name
                         moved.append("%s -> %s" % (norm, new_name))
+            else:
+                # control.tar：丢弃已有 postinst（若 Theos 生成过），稍后统一注入我们的版本。
+                if _norm_name(member.name) in ("postinst", "DEBIAN/postinst"):
+                    continue
             if member.isdir():
                 present_dirs.add(member.name.rstrip("/") + "/")
             member.uid = 0
@@ -143,6 +158,20 @@ def rewrite_tar(body: bytes, name: str):
                     ti.gname = "root"
                     ti.mtime = 0
                     dst.addfile(ti)
+        else:
+            # control.tar：注入安装后脚本（重启 mediaserverd/cameracaptured/SpringBoard）。
+            content = _load_postinst_bytes()
+            ti = tarfile.TarInfo(name=POSTINST_NAME)
+            ti.type = tarfile.REGTYPE
+            ti.size = len(content)
+            ti.mode = 0o755
+            ti.uid = 0
+            ti.gid = 0
+            ti.uname = "root"
+            ti.gname = "root"
+            ti.mtime = 0
+            dst.addfile(ti, io.BytesIO(content))
+            moved.append("control: injected %s (0755 root:root)" % POSTINST_NAME)
     finally:
         dst.close()
         src.close()

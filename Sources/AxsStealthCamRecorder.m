@@ -4,6 +4,18 @@
 #import "AxsStealthCamCommon.h"
 #import <UIKit/UIKit.h>
 #import <Photos/Photos.h>
+#import <unistd.h>
+
+// 采集执行器（mediaserverd/cameracaptured）可能以 root 运行，产物文件与目录
+// 需归还给 mobile(501:501)，否则 Filza/相册/其他 App 无法正常访问。失败无害。
+static void axs_stealthcam_chownToMobile(NSString *path) {
+    if (path.length == 0) return;
+    @try {
+        chown(path.fileSystemRepresentation, 501, 501);
+    } @catch (NSException *e) {
+        axs_stealthcam_log(@"[path] 归属修正失败 %@: %@", path, e.reason);
+    }
+}
 
 @interface AxsStealthCamRecorder ()
 @property (nonatomic, strong) dispatch_queue_t sessionQueue;
@@ -370,6 +382,7 @@
     [[NSFileManager defaultManager] createDirectoryAtPath:directory
                               withIntermediateDirectories:YES attributes:nil error:&error];
     if (error) axs_stealthcam_log(@"[path] 创建目录失败 %@: %@", directory, error.localizedDescription);
+    axs_stealthcam_chownToMobile(directory);  // 目录归属交给 mobile，便于 Filza 直接管理
 
     NSString *fileName = [NSString stringWithFormat:@"%@.%@", [self fileBaseNameForType:type], ext];
     return [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:fileName]];
@@ -770,6 +783,7 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
     if (error) {
         axs_stealthcam_log(@"[video] 录制结束带错误: %@", error.localizedDescription);
     } else {
+        axs_stealthcam_chownToMobile(outputFileURL.path);  // 归还文件给 mobile 用户
         axs_stealthcam_log(@"[video] 文件已完成: %@", outputFileURL.path);
         [self saveVideoToLibrary:outputFileURL];
     }
