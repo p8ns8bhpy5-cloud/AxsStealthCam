@@ -19,5 +19,5 @@ AxsStealthCam_LDFLAGS = -undefined dynamic_lookup
 
 include $(THEOS_MAKE_PATH)/tweak.mk
 
-SUBPROJECTS += AxsStealthCamPrefs AxsStealthCamCCVideo AxsStealthCamCCAudio
+SUBPROJECTS += AxsStealthCamPrefs AxsStealthCamCCVideo AxsStealthCamCCAudio AxsStealthCamCCPhoto
 include $(THEOS_MAKE_PATH)/aggregate.mk

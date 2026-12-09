@@ -290,6 +290,37 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>label</key>
+			<string>测试与触发（不依赖控制中心）</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>立即拍照</string>
+			<key>action</key>
+			<string>axs_stealthcam_capturePhoto:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>切换录像（开始 / 停止）</string>
+			<key>action</key>
+			<string>axs_stealthcam_toggleVideo:</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>切换录音（开始 / 停止）</string>
+			<key>action</key>
+			<string>axs_stealthcam_toggleAudio:</string>
+		</dict>
+
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
 			<string>存储与命名</string>
 		</dict>
 		<dict>

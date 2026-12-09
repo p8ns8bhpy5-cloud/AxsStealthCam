@@ -444,19 +444,27 @@
     }
     if (![self cfgBool:@"recordVideo" def:YES]) {
         axs_stealthcam_log(@"[video] 录像功能已在设置中关闭");
+        [self broadcastState];
         return;
     }
-    if (![self ensureVideoPermission]) return;
+    if (![self ensureVideoPermission]) {
+        [self broadcastState];
+        return;
+    }
 
     BOOL recordAudio = [self cfgBool:@"recordAudio" def:YES];
     if (recordAudio && ![self ensureAudioPermission]) recordAudio = NO;
 
-    if (![self setupSessionWithMovieOutput:YES recordAudio:recordAudio]) return;
+    if (![self setupSessionWithMovieOutput:YES recordAudio:recordAudio]) {
+        [self broadcastState];
+        return;
+    }
 
     [self.session startRunning];
     if (!self.session.isRunning) {
         axs_stealthcam_log(@"[video] session 未进入 running");
         [self teardownSession];
+        [self broadcastState];
         return;
     }
 
@@ -570,8 +578,14 @@
         axs_stealthcam_log(@"[audio] 已在录音，忽略重复启动");
         return;
     }
-    if (![self ensureAudioPermission]) return;
-    if (![self activateAudioSessionForRecording:YES]) return;
+    if (![self ensureAudioPermission]) {
+        [self broadcastState];
+        return;
+    }
+    if (![self activateAudioSessionForRecording:YES]) {
+        [self broadcastState];
+        return;
+    }
 
     NSURL *url = [self outputURLForType:@"audio" ext:@"m4a"];
     NSError *error = nil;
@@ -585,12 +599,14 @@
     AVAudioRecorder *recorder = [[AVAudioRecorder alloc] initWithURL:url settings:settings error:&error];
     if (error || !recorder) {
         axs_stealthcam_log(@"[audio] 创建录音器失败: %@", error.localizedDescription);
+        [self broadcastState];
         return;
     }
     recorder.delegate = self;
     [recorder prepareToRecord];
     if (![recorder record]) {
         axs_stealthcam_log(@"[audio] record 启动失败");
+        [self broadcastState];
         return;
     }
     self.audioRecorder = recorder;
