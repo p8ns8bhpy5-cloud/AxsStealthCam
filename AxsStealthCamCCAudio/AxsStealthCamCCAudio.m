@@ -4,6 +4,9 @@
 @interface AxsStealthCamCCAudio ()
 @property (nonatomic, assign) BOOL axs_selected;
 @property (nonatomic, assign) dispatch_once_t axs_once;
+- (void)axs_ensureInitialized;
+- (BOOL)axs_readInitialState;
+- (void)axs_handleStateChanged;
 @end
 
 static void axs_ccaudio_stateCallback(CFNotificationCenterRef center, void *observer,

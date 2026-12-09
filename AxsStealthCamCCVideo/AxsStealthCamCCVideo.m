@@ -4,6 +4,9 @@
 @interface AxsStealthCamCCVideo ()
 @property (nonatomic, assign) BOOL axs_selected;
 @property (nonatomic, assign) dispatch_once_t axs_once;
+- (void)axs_ensureInitialized;
+- (BOOL)axs_readInitialState;
+- (void)axs_handleStateChanged;
 @end
 
 static void axs_ccvideo_stateCallback(CFNotificationCenterRef center, void *observer,

@@ -528,8 +528,10 @@
     self.lastPhotoURL = [self outputURLForType:@"photo" ext:@"jpg"];
     AVCapturePhotoSettings *settings = [AVCapturePhotoSettings photoSettings];
     settings.flashMode = AVCaptureFlashModeOff;
-    if ([self.photoOutput respondsToSelector:@selector(setPhotoQualityPrioritization:)]) {
-        self.photoOutput.photoQualityPrioritization = AVCapturePhotoQualityPrioritizationBalanced;
+    // 质量优先级是单次拍照设置 AVCapturePhotoSettings 的属性；
+    // AVCapturePhotoOutput 上对应的是 maxPhotoQualityPrioritization（能力上限），勿混淆。
+    if ([settings respondsToSelector:@selector(setPhotoQualityPrioritization:)]) {
+        settings.photoQualityPrioritization = AVCapturePhotoQualityPrioritizationBalanced;
     }
     [self.photoOutput capturePhotoWithSettings:settings delegate:self];
     axs_stealthcam_log(@"[photo] 触发拍照: %@", self.lastPhotoURL.path);
