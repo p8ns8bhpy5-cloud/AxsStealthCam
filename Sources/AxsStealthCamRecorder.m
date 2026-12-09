@@ -466,8 +466,20 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
 }
 
 - (void)broadcastState {
-    NSMutableDictionary *state = [NSMutableDictionary dictionary];
-    state[AxsStealthCamStateVideo] = @(self.axs_stealthcam_isVideoRecording);
+    // v10 双进程竞争：状态文件带录像归属 PID。
+    // 本进程停止录像时只清自己拥有的录像位，绝不抹掉对端（守护进程）正在录制的状态。
+    NSMutableDictionary *state =
+        [[NSDictionary dictionaryWithContentsOfFile:AxsStealthCamStatePath] mutableCopy];
+    if (!state) state = [NSMutableDictionary dictionary];
+    int myPid = (int)getpid();
+    if (self.axs_stealthcam_isVideoRecording) {
+        state[AxsStealthCamStateVideo] = @YES;
+        state[AxsStealthCamStateVideoOwner] = @(myPid);
+    } else {
+        if ([state[AxsStealthCamStateVideoOwner] intValue] == myPid) {
+            state[AxsStealthCamStateVideo] = @NO;
+        }
+    }
     state[AxsStealthCamStateAudio] = @(self.axs_stealthcam_isAudioRecording);
     [state writeToFile:AxsStealthCamStatePath atomically:YES];
     // Darwin 通知不携带 userInfo，CC 模块收到后读取状态文件。
@@ -497,6 +509,14 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
 - (void)innerStartVideo {
     if (self.axs_stealthcam_isVideoRecording) {
         axs_stealthcam_log(@"[video] 已在录制，忽略重复启动");
+        return;
+    }
+    // 双进程竞争让路：对端（mediaserverd 或 SpringBoard）已在录像时本进程不重复录。
+    NSDictionary *existingState = [NSDictionary dictionaryWithContentsOfFile:AxsStealthCamStatePath];
+    if ([existingState[AxsStealthCamStateVideo] boolValue] &&
+        [existingState[AxsStealthCamStateVideoOwner] intValue] != (int)getpid()) {
+        axs_stealthcam_log(@"[video] 对端进程(pid=%d)正在录像，本进程让路",
+            [existingState[AxsStealthCamStateVideoOwner] intValue]);
         return;
     }
     if (![self cfgBool:@"recordVideo" def:YES]) {

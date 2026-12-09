@@ -12,9 +12,15 @@
 
 #import <UIKit/UIKit.h>
 #import "AxsStealthCamController.h"
+#import "AxsStealthCamTrace.h"
+#import <unistd.h>
 
 %ctor {
     @autoreleasepool {
+        // v10 早期标记：dylib 一被加载（尚未执行任何安装逻辑）就立即写日志。
+        // 作用：下一条日志即可分辨"守护进程未被 ElleKit 注入"（无 [MS] [ctor] 行）
+        // 与"注入了但安装阶段崩溃"（有 [ctor] 行、无 [install] 行）。
+        axs_stealthcam_log(@"[ctor] dylib 已加载 pid=%d uid=%d", (int)getpid(), (int)getuid());
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 8 * NSEC_PER_SEC),
                        dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
             [AxsStealthCamController axs_stealthcam_install];

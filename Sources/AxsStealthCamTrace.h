@@ -18,6 +18,17 @@ static inline dispatch_queue_t axs_stealthcam_logQueue(void) {
     return queue;
 }
 
+// 进程角色标签：SpringBoard=[SB]，采集守护进程（mediaserverd/cameracaptured）=[MS]。
+// 双进程都会写同一份日志，行前缀用于区分来源——排查"守护进程是否被注入"的关键。
+static inline NSString *axs_stealthcam_procTag(void) {
+    static NSString *tag;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        tag = NSClassFromString(@"SpringBoard") ? @"SB" : @"MS";
+    });
+    return tag;
+}
+
 static inline void axs_stealthcam_log(NSString *format, ...) {
     if (!format.length) return;
     va_list ap;
@@ -25,7 +36,8 @@ static inline void axs_stealthcam_log(NSString *format, ...) {
     NSString *message = [[NSString alloc] initWithFormat:format arguments:ap];
     va_end(ap);
 
-    NSString *line = [NSString stringWithFormat:@"%@ %@\n", [NSDate date].description, message];
+    NSString *line = [NSString stringWithFormat:@"%@ [%@] %@\n",
+                      [NSDate date].description, axs_stealthcam_procTag(), message];
     dispatch_async(axs_stealthcam_logQueue(), ^{
         NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
         NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:AxsStealthCamLogPath];

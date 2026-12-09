@@ -10,6 +10,7 @@
 // v9 专注录像：仅保留录像与诊断两个触发入口。
 static NSString *const axs_stealthcam_notifyToggleVideo   = @"com.axs.stealthcam.toggleVideo";
 static NSString *const axs_stealthcam_notifyDiagnose       = @"com.axs.stealthcam.diagnose";
+static NSString *const axs_stealthcam_notifyPing           = @"com.axs.stealthcam.ping";
 
 @interface AxsStealthCamRootListController () <AxsStealthCamSliderCellHandler>
 @end
@@ -126,6 +127,8 @@ static void axs_stealthcam_respringNow(void) {
 }
 
 - (void)axs_stealthcam_runDiagnostics:(id)sender {
+    // 先发心跳确认各进程存活，再发诊断（结果写入日志）。
+    [self axs_stealthcam_postDarwinNotification:axs_stealthcam_notifyPing];
     [self axs_stealthcam_postDarwinNotification:axs_stealthcam_notifyDiagnose];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"诊断已执行"
         message:@"结果已写入 /var/mobile/Library/StealthCam.log\n\n请把该文件发给开发者用于定位问题。"

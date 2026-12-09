@@ -1,16 +1,31 @@
 #!/bin/sh
-# AxsStealthCam v9 安装后脚本：
-# 采集执行器已迁移到 mediaserverd / cameracaptured 守护进程，
-# 安装/升级后必须重启这些进程才能加载新 dylib（SpringBoard 一并注销刷新 UI）。
-# 使用 killall -9 确保 launchd 立即拉起新进程。
-for p in mediaserverd cameracaptured; do
-    killall -9 "$p" 2>/dev/null \
-        || /var/jb/usr/bin/killall -9 "$p" 2>/dev/null \
-        || /usr/bin/killall -9 "$p" 2>/dev/null \
-        || true
+# AxsStealthCam v10 安装后脚本（加固版）：
+# 采集执行器在 mediaserverd / cameracaptured 守护进程内，安装/升级后必须重启
+# 这些进程才能加载新 dylib。killall 与 launchctl kickstart 双通道兜底，
+# 最后注销 SpringBoard 刷新 UI。任何一步失败都不阻塞安装（|| true）。
+
+KILLALL=""
+for c in /var/jb/usr/bin/killall /var/jb/bin/killall /usr/bin/killall /bin/killall; do
+    if [ -x "$c" ]; then KILLALL="$c"; break; fi
 done
-killall SpringBoard 2>/dev/null \
-    || /var/jb/usr/bin/killall SpringBoard 2>/dev/null \
-    || /usr/bin/killall SpringBoard 2>/dev/null \
-    || true
+
+LAUNCHCTL=""
+for c in /var/jb/bin/launchctl /var/jb/usr/bin/launchctl /bin/launchctl /usr/bin/launchctl; do
+    if [ -x "$c" ]; then LAUNCHCTL="$c"; break; fi
+done
+
+for p in mediaserverd cameracaptured; do
+    if [ -n "$KILLALL" ]; then
+        "$KILLALL" -9 "$p" 2>/dev/null
+    fi
+    # kickstart -k 直接重启 launchd 服务（killall 失效时的兜底通道）。
+    if [ -n "$LAUNCHCTL" ]; then
+        "$LAUNCHCTL" kickstart -k "system/com.apple.${p}" 2>/dev/null
+    fi
+done
+
+if [ -n "$KILLALL" ]; then
+    "$KILLALL" SpringBoard 2>/dev/null
+fi
+
 exit 0

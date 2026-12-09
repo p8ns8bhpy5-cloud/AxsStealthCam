@@ -28,13 +28,17 @@ static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *
     NSString *note = (__bridge NSString *)name;
     BOOL executor = axs_stealthcam_isCaptureExecutor();
 
-    // 诊断由采集执行器执行；SpringBoard 侧只留提示，避免在 UI 进程里再起会话。
+    // 心跳应答：每个收到 ping 的进程都立即留痕，用于确认守护进程是否被注入。
+    if ([note isEqualToString:AxsStealthCamNotifyPing]) {
+        axs_stealthcam_log(@"[pong] 进程 %@ 在线（角色=%@）",
+            axs_stealthcam_procTag(), executor ? @"执行器" : @"UI");
+        return;
+    }
+
+    // 诊断：双进程都执行。SpringBoard 段可证明 UI 进程状态，
+    // mediaserverd 段（[MS] 前缀）可证明守护进程采集是否真正可用。
     if ([note isEqualToString:AxsStealthCamNotifyDiagnose]) {
-        if (executor) {
-            [[AxsStealthCamRecorder axs_stealthcam_sharedRecorder] axs_stealthcam_runDiagnostics];
-        } else {
-            axs_stealthcam_log(@"[notify] 诊断请求到达 SpringBoard（UI 角色），由 mediaserverd 执行");
-        }
+        [[AxsStealthCamRecorder axs_stealthcam_sharedRecorder] axs_stealthcam_runDiagnostics];
         return;
     }
 
@@ -51,24 +55,54 @@ static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *
         return;
     }
 
-    // 其余均为采集触发请求：只有采集执行器有权执行。
-    if (!executor) {
-        axs_stealthcam_log(@"[notify] 采集请求 %@ 到达 SpringBoard（UI 角色），忽略——录像由 mediaserverd 执行", note);
+    // 录像触发（v10）：双进程竞争执行——
+    // mediaserverd 若被注入，其会话能真正 startRunning，成为执行者；
+    // SpringBoard 侧若被系统封杀（isRunning=0）会自行退出不留产物；
+    // 若两个进程都能运行，靠状态文件 videoOwner 让路，避免重复录像。
+    BOOL isVideoTrigger = [note isEqualToString:AxsStealthCamNotifyToggleVideo] ||
+                          [note isEqualToString:AxsStealthCamNotifyStartVideo] ||
+                          [note isEqualToString:AxsStealthCamNotifyStopVideo];
+    if (isVideoTrigger) {
+        if (![AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
+            axs_stealthcam_log(@"[notify] 插件未启用，忽略 %@", note);
+            return;
+        }
+        AxsStealthCamRecorder *recorder = [AxsStealthCamRecorder axs_stealthcam_sharedRecorder];
+        if ([note isEqualToString:AxsStealthCamNotifyToggleVideo]) {
+            [recorder axs_stealthcam_toggleVideo];
+        } else if ([note isEqualToString:AxsStealthCamNotifyStartVideo]) {
+            [recorder axs_stealthcam_startVideo];
+        } else {
+            [recorder axs_stealthcam_stopVideo];
+        }
+        // 看门狗（仅 SpringBoard）：4 秒后仍无任何进程在录 → 守护进程大概率未注入。
+        if (!executor) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
+                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:AxsStealthCamStatePath];
+                BOOL anyRecording = [state[AxsStealthCamStateVideo] boolValue];
+                if (!anyRecording) {
+                    axs_stealthcam_log(@"[watchdog] 发起录像 4 秒后无任何进程在录——"
+                        @"mediaserverd 大概率未被注入或未重启。请重启手机并重新越狱后再测试"
+                        @"（NathanLR 每次开机越狱时才会向新进程注入新装插件）。");
+                }
+            });
+        }
         return;
     }
-    if (![[AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
+
+    // 其余触发（拍照/录音，v9 起已无入口）：仅采集执行器执行。
+    if (!executor) {
+        axs_stealthcam_log(@"[notify] 采集请求 %@ 到达 SpringBoard（UI 角色），忽略", note);
+        return;
+    }
+    if (![AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
         axs_stealthcam_log(@"[notify] 插件未启用，忽略 %@", note);
         return;
     }
     AxsStealthCamRecorder *recorder = [AxsStealthCamRecorder axs_stealthcam_sharedRecorder];
 
-    if ([note isEqualToString:AxsStealthCamNotifyToggleVideo]) {
-        [recorder axs_stealthcam_toggleVideo];
-    } else if ([note isEqualToString:AxsStealthCamNotifyStartVideo]) {
-        [recorder axs_stealthcam_startVideo];
-    } else if ([note isEqualToString:AxsStealthCamNotifyStopVideo]) {
-        [recorder axs_stealthcam_stopVideo];
-    } else if ([note isEqualToString:AxsStealthCamNotifyCapturePhoto]) {
+    if ([note isEqualToString:AxsStealthCamNotifyCapturePhoto]) {
         [recorder axs_stealthcam_capturePhoto];
     } else if ([note isEqualToString:AxsStealthCamNotifyToggleAudio]) {
         [recorder axs_stealthcam_toggleAudio];
@@ -261,7 +295,7 @@ static void axs_stealthcam_installVolumeHooks(void) {
             } @catch (NSException *e) {
                 axs_stealthcam_log(@"[install] 音量键挂接段异常: %@", e.reason);
             }
-            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v9，录像专用，采集执行器=mediaserverd，角色=%@）",
+            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v10，双进程竞争录像，角色=%@）",
                 axs_stealthcam_isCaptureExecutor() ? @"采集守护进程" : @"SpringBoard",
                 axs_stealthcam_isCaptureExecutor() ? @"执行器" : @"UI");
         }
