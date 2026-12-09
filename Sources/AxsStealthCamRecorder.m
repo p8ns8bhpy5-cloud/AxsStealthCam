@@ -56,6 +56,12 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
                                                  selector:@selector(axs_stealthcam_sessionRuntimeError:)
                                                      name:AVCaptureSessionRuntimeErrorNotification
                                                    object:nil];
+        // v10.1 新增：会话被打断是独立于运行时错误的另一条通道，带打断原因码——
+        // startRunning 静默失败但错误通知不发时，打断通知可能给出真正的系统策略原因。
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(axs_stealthcam_sessionInterrupted:)
+                                                     name:AVCaptureSessionWasInterruptedNotification
+                                                   object:nil];
         // 震动器不在单例创建时构造（安装可能在 SpringBoard 启动早期触发），
         // 改为首次使用时在主线程惰性创建，避免注入阶段触碰 UIKit。
     }
@@ -67,9 +73,20 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
     if (![self axs_stealthcam_ownsSession:session]) return;   // 只关心本引擎会话
     NSError *error = note.userInfo[AVCaptureSessionErrorKey];
     if (error) {
-        axs_stealthcam_log(@"[session] 运行时错误: code=%ld domain=%@ desc=%@",
-            (long)error.code, error.domain, error.localizedDescription);
+        axs_stealthcam_log(@"[session] 运行时错误: code=%ld domain=%@ desc=%@ userInfo=%@",
+            (long)error.code, error.domain, error.localizedDescription, note.userInfo);
+    } else {
+        axs_stealthcam_log(@"[session] 运行时错误通知（无 NSError）: userInfo=%@", note.userInfo);
     }
+}
+
+- (void)axs_stealthcam_sessionInterrupted:(NSNotification *)note {
+    AVCaptureSession *session = note.object;
+    if (![self axs_stealthcam_ownsSession:session]) return;
+    // 常见 reason：0=无 1=视频不可用 2=音频不可用 3=视频不可恢复中断（被系统策略打断）
+    // 4=音频不可恢复中断 5=其他后台应用优先占用。落日志可定位"被谁/为何打断"。
+    NSNumber *reason = note.userInfo[AVCaptureSessionInterruptionReasonKey];
+    axs_stealthcam_log(@"[session] 会话被打断: reason=%@ userInfo=%@", reason, note.userInfo);
 }
 
 #pragma mark - 配置读取
