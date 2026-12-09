@@ -1,0 +1,671 @@
+#import "AxsStealthCamRecorder.h"
+#import "AxsStealthCamConfig.h"
+#import "AxsStealthCamTrace.h"
+#import "AxsStealthCamCommon.h"
+#import <UIKit/UIKit.h>
+#import <Photos/Photos.h>
+
+@interface AxsStealthCamRecorder ()
+@property (nonatomic, strong) dispatch_queue_t sessionQueue;
+@property (nonatomic, strong) AVCaptureSession *session;
+@property (nonatomic, strong) AVCaptureDeviceInput *videoInput;
+@property (nonatomic, strong) AVCaptureDeviceInput *audioInput;
+@property (nonatomic, strong) AVCapturePhotoOutput *photoOutput;
+@property (nonatomic, strong) AVCaptureMovieFileOutput *movieOutput;
+@property (nonatomic, strong) AVAudioRecorder *audioRecorder;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *feedbackGenerator;
+
+@property (atomic, assign, readwrite) BOOL axs_stealthcam_isVideoRecording;
+@property (atomic, assign, readwrite) BOOL axs_stealthcam_isAudioRecording;
+@property (nonatomic, assign) BOOL photoTemporary;   // 当前 session 是为单次拍照临时搭建
+@property (nonatomic, assign) BOOL tearingDown;      // 正在主动拆除，放行 stopRunning
+@property (nonatomic, strong) NSURL *lastPhotoURL;
+@property (nonatomic, strong) NSURL *currentVideoURL;
+@end
+
+@implementation AxsStealthCamRecorder
+
++ (instancetype)axs_stealthcam_sharedRecorder {
+    static AxsStealthCamRecorder *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[self alloc] init];
+    });
+    return instance;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _sessionQueue = dispatch_queue_create("com.axs.stealthcam.session", DISPATCH_QUEUE_SERIAL);
+        _feedbackGenerator = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleHeavy];
+        [_feedbackGenerator prepare];
+    }
+    return self;
+}
+
+#pragma mark - 配置读取
+
+- (AxsStealthCamConfig *)config {
+    return [AxsStealthCamConfig axs_stealthcam_shared];
+}
+
+- (BOOL)cfgBool:(NSString *)key def:(BOOL)def {
+    return [self.config axs_stealthcam_boolForKey:key defaultValue:def];
+}
+
+- (NSInteger)cfgInt:(NSString *)key def:(NSInteger)def {
+    return [self.config axs_stealthcam_integerForKey:key defaultValue:def];
+}
+
+- (double)cfgDouble:(NSString *)key def:(double)def {
+    return [self.config axs_stealthcam_doubleForKey:key defaultValue:def];
+}
+
+- (NSString *)cfgString:(NSString *)key def:(NSString *)def {
+    return [self.config axs_stealthcam_stringForKey:key defaultValue:def];
+}
+
+#pragma mark - 权限
+
+- (BOOL)ensureVideoPermission {
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeVideo];
+    if (status == AVAuthorizationStatusAuthorized) return YES;
+    if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
+        axs_stealthcam_log(@"[perm] 相机权限被拒绝/限制");
+        return NO;
+    }
+    __block BOOL granted = NO;
+    dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeVideo completionHandler:^(BOOL ok) {
+        granted = ok;
+        dispatch_semaphore_signal(sema);
+    }];
+    dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    return granted;
+}
+
+- (BOOL)ensureAudioPermission {
+    AVAuthorizationStatus status = [AVCaptureDevice authorizationStatusForMediaType:AVMediaTypeAudio];
+    if (status == AVAuthorizationStatusAuthorized) return YES;
+    if (status == AVAuthorizationStatusDenied || status == AVAuthorizationStatusRestricted) {
+        axs_stealthcam_log(@"[perm] 麦克风权限被拒绝/限制");
+        return NO;
+    }
+    __block BOOL granted = NO;
+    dispatch_semaphore_t sema = dispatch_semaphore_create(0);
+    [AVCaptureDevice requestAccessForMediaType:AVMediaTypeAudio completionHandler:^(BOOL ok) {
+        granted = ok;
+        dispatch_semaphore_signal(sema);
+    }];
+    dispatch_semaphore_wait(sema, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    return granted;
+}
+
+#pragma mark - 设备 / 会话搭建
+
+- (AVCaptureDevice *)videoDeviceForPosition:(AVCaptureDevicePosition)position ultraWide:(BOOL)ultraWide {
+    NSMutableArray<AVCaptureDeviceType> *types = [NSMutableArray array];
+    if (position == AVCaptureDevicePositionBack) {
+        if (ultraWide) [types addObject:AVCaptureDeviceTypeBuiltInUltraWideCamera];
+        [types addObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+        [types addObject:AVCaptureDeviceTypeBuiltInTelephotoCamera];
+    } else {
+        [types addObject:AVCaptureDeviceTypeBuiltInWideAngleCamera];
+    }
+    AVCaptureDeviceDiscoverySession *discovery =
+        [AVCaptureDeviceDiscoverySession discoverySessionWithDeviceTypes:types
+                                                                mediaType:AVMediaTypeVideo
+                                                                 position:position];
+    // discovery 返回顺序不保证，按配置的优先级逐个匹配。
+    for (AVCaptureDeviceType type in types) {
+        for (AVCaptureDevice *device in discovery.devices) {
+            if ([device.deviceType isEqualToString:type]) return device;
+        }
+    }
+    return discovery.devices.firstObject;
+}
+
+- (AVCaptureSessionPreset)presetFromQuality {
+    switch ([self cfgInt:@"videoQuality" def:0]) {
+        case 1:  return AVCaptureSessionPreset1280x720;
+        case 2:  return AVCaptureSessionPreset640x480;
+        default: return AVCaptureSessionPresetHigh;
+    }
+}
+
+- (void)applyFrameRateToDevice:(AVCaptureDevice *)device {
+    NSInteger fps = [self cfgInt:@"videoFPS" def:0] == 1 ? 60 : 30;
+    CMTime duration = CMTimeMake(1, (int32_t)fps);
+    NSError *error = nil;
+    if (![device lockForConfiguration:&error]) {
+        axs_stealthcam_log(@"[fps] lockForConfiguration 失败: %@", error.localizedDescription);
+        return;
+    }
+    BOOL supported = NO;
+    for (AVFrameRateRange *range in device.activeFormat.videoSupportedFrameRateRanges) {
+        if (CMTimeCompare(duration, range.minFrameDuration) >= 0 &&
+            CMTimeCompare(duration, range.maxFrameDuration) <= 0) {
+            supported = YES;
+            break;
+        }
+    }
+    if (supported) {
+        device.activeVideoMinFrameDuration = duration;
+        device.activeVideoMaxFrameDuration = duration;
+    }
+    [device unlockForConfiguration];
+}
+
+- (void)applyTorchToDevice:(AVCaptureDevice *)device {
+    if (![self cfgBool:@"torchEnabled" def:NO]) return;
+    if (device.position != AVCaptureDevicePositionBack || !device.hasTorch) return;
+    NSError *error = nil;
+    if (![device lockForConfiguration:&error]) return;
+    if ([device isTorchModeSupported:AVCaptureTorchModeOn]) {
+        float level = (float)[self cfgDouble:@"torchLevel" def:0.5];
+        level = MAX(0.1f, MIN(1.0f, level));
+        [device setTorchModeOnWithLevel:level error:&error];
+        if (error) axs_stealthcam_log(@"[torch] 开启失败: %@", error.localizedDescription);
+    }
+    [device unlockForConfiguration];
+}
+
+- (void)disableTorchForDevice:(AVCaptureDevice *)device {
+    if (!device || !device.hasTorch) return;
+    @try {
+        [device lockForConfiguration:nil];
+        [device setTorchMode:AVCaptureTorchModeOff];
+        [device unlockForConfiguration];
+    } @catch (__unused NSException *e) {}
+}
+
+- (BOOL)activateAudioSessionForRecording:(BOOL)record {
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    NSString *category = record ? AVAudioSessionCategoryPlayAndRecord : AVAudioSessionCategoryRecord;
+    NSUInteger options = AVAudioSessionCategoryOptionAllowBluetooth;
+    if ([self cfgBool:@"mixWithOthers" def:YES]) {
+        options |= AVAudioSessionCategoryOptionMixWithOthers;
+    }
+    if (record) options |= AVAudioSessionCategoryOptionDefaultToSpeaker;
+    NSError *error = nil;
+    [session setCategory:category withOptions:options error:&error];
+    if (error) {
+        axs_stealthcam_log(@"[audio] setCategory 失败: %@", error.localizedDescription);
+        return NO;
+    }
+    [session setActive:YES error:&error];
+    if (error) {
+        axs_stealthcam_log(@"[audio] setActive 失败: %@", error.localizedDescription);
+        return NO;
+    }
+    return YES;
+}
+
+- (void)deactivateAudioSessionIfIdle {
+    if (self.axs_stealthcam_isVideoRecording || self.axs_stealthcam_isAudioRecording) return;
+    [[AVAudioSession sharedInstance] setActive:NO
+                                   withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                         error:nil];
+}
+
+// 搭建视频会话。withMovie=YES 时额外加入录像输出（拍照输出始终加入，便于录像中抓拍）。
+- (BOOL)setupSessionWithMovieOutput:(BOOL)withMovie recordAudio:(BOOL)recordAudio {
+    AVCaptureSession *session = [[AVCaptureSession alloc] init];
+    session.sessionPreset = [self presetFromQuality];
+
+    AVCaptureDevicePosition position = [self cfgInt:@"cameraPosition" def:0] == 1
+        ? AVCaptureDevicePositionFront : AVCaptureDevicePositionBack;
+    BOOL ultraWide = [self cfgBool:@"ultraWide" def:NO];
+    AVCaptureDevice *videoDevice = [self videoDeviceForPosition:position ultraWide:ultraWide];
+    if (!videoDevice) {
+        axs_stealthcam_log(@"[setup] 未找到可用摄像头 position=%ld", (long)position);
+        return NO;
+    }
+
+    NSError *error = nil;
+    AVCaptureDeviceInput *videoInput = [AVCaptureDeviceInput deviceInputWithDevice:videoDevice error:&error];
+    if (error || !videoInput) {
+        axs_stealthcam_log(@"[setup] 视频输入创建失败: %@", error.localizedDescription);
+        return NO;
+    }
+    if (![session canAddInput:videoInput]) {
+        axs_stealthcam_log(@"[setup] 无法加入视频输入");
+        return NO;
+    }
+    [session addInput:videoInput];
+    self.videoInput = videoInput;
+
+    self.audioInput = nil;
+    if (recordAudio) {
+        AVCaptureDevice *audioDevice = [AVCaptureDevice defaultDeviceWithMediaType:AVMediaTypeAudio];
+        AVCaptureDeviceInput *audioInput = [AVCaptureDeviceInput deviceInputWithDevice:audioDevice error:&error];
+        if (audioInput && [session canAddInput:audioInput]) {
+            [session addInput:audioInput];
+            self.audioInput = audioInput;
+        } else {
+            axs_stealthcam_log(@"[setup] 音频输入不可用，降级为无声: %@", error.localizedDescription);
+        }
+    }
+
+    AVCapturePhotoOutput *photoOutput = [[AVCapturePhotoOutput alloc] init];
+    if ([session canAddOutput:photoOutput]) {
+        [session addOutput:photoOutput];
+        self.photoOutput = photoOutput;
+    } else {
+        axs_stealthcam_log(@"[setup] 无法加入拍照输出");
+        return NO;
+    }
+
+    self.movieOutput = nil;
+    if (withMovie) {
+        AVCaptureMovieFileOutput *movieOutput = [[AVCaptureMovieFileOutput alloc] init];
+        if ([session canAddOutput:movieOutput]) {
+            [session addOutput:movieOutput];
+            self.movieOutput = movieOutput;
+        } else {
+            axs_stealthcam_log(@"[setup] 无法加入录像输出");
+            return NO;
+        }
+    }
+
+    [self applyFrameRateToDevice:videoDevice];
+    [self applyTorchToDevice:videoDevice];
+    if (recordAudio) [self activateAudioSessionForRecording:YES];
+
+    self.session = session;
+    return YES;
+}
+
+- (void)teardownSession {
+    self.tearingDown = YES;
+    @try {
+        if (self.movieOutput.isRecording) [self.movieOutput stopRecording];
+        if (self.session.isRunning) [self.session stopRunning];
+        [self disableTorchForDevice:self.videoInput.device];
+    } @catch (__unused NSException *e) {}
+    self.session = nil;
+    self.videoInput = nil;
+    self.audioInput = nil;
+    self.photoOutput = nil;
+    self.movieOutput = nil;
+    self.photoTemporary = NO;
+    self.tearingDown = NO;
+    [self deactivateAudioSessionIfIdle];
+}
+
+#pragma mark - 落盘路径
+
+- (NSString *)fileBaseNameForType:(NSString *)type {
+    NSDate *now = [NSDate date];
+    NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
+    formatter.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    formatter.dateFormat = @"yyyyMMdd";
+    NSString *date = [formatter stringFromDate:now];
+    formatter.dateFormat = @"HHmmssSSS";
+    NSString *time = [formatter stringFromDate:now];
+
+    NSString *tpl = [self cfgString:@"filenameTemplate" def:@"SC-{date}-{type}"];
+    if (tpl.length == 0) tpl = @"SC-{date}-{type}";
+    NSString *base = tpl;
+    base = [base stringByReplacingOccurrencesOfString:@"{date}" withString:date];
+    base = [base stringByReplacingOccurrencesOfString:@"{time}" withString:time];
+    base = [base stringByReplacingOccurrencesOfString:@"{type}" withString:type];
+    base = [base stringByReplacingOccurrencesOfString:@"{seq}" withString:time];
+
+    NSCharacterSet *illegal = [NSCharacterSet characterSetWithCharactersInString:@"/:\\?%*|\"<>"];
+    base = [[base componentsSeparatedByCharactersInSet:illegal] componentsJoinedByString:@"_"];
+    if (base.length == 0) base = [NSString stringWithFormat:@"SC-%@-%@", date, type];
+    return base;
+}
+
+- (NSURL *)outputURLForType:(NSString *)type ext:(NSString *)ext {
+    NSString *folder = [self cfgString:@"saveFolder" def:@"StealthCam"];
+    folder = folder.lastPathComponent;  // 只取末级目录，防止路径穿越
+    if (folder.length == 0) folder = @"StealthCam";
+    NSString *directory = [@"/var/mobile/Media" stringByAppendingPathComponent:folder];
+
+    NSError *error = nil;
+    [[NSFileManager defaultManager] createDirectoryAtPath:directory
+                              withIntermediateDirectories:YES attributes:nil error:&error];
+    if (error) axs_stealthcam_log(@"[path] 创建目录失败 %@: %@", directory, error.localizedDescription);
+
+    NSString *fileName = [NSString stringWithFormat:@"%@.%@", [self fileBaseNameForType:type], ext];
+    return [NSURL fileURLWithPath:[directory stringByAppendingPathComponent:fileName]];
+}
+
+#pragma mark - 相册（best-effort，失败不影响文件落盘）
+
+- (void)saveImageToLibrary:(NSURL *)url {
+    if (![self cfgBool:@"saveToPhotos" def:YES]) return;
+    @try {
+        PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatus];
+        if (status == PHAuthorizationStatusNotDetermined) {
+            [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus s) {
+                if (s == PHAuthorizationStatusAuthorized || s == PHAuthorizationStatusLimited) {
+                    [self performSaveImage:url];
+                } else {
+                    axs_stealthcam_log(@"[相册] 未授权，照片仅保存到文件");
+                }
+            }];
+        } else if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
+            [self performSaveImage:url];
+        } else {
+            axs_stealthcam_log(@"[相册] 状态 %ld，照片仅保存到文件", (long)status);
+        }
+    } @catch (NSException *e) {
+        axs_stealthcam_log(@"[相册] 保存照片异常: %@", e.reason);
+    }
+}
+
+- (void)performSaveImage:(NSURL *)url {
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        [PHAssetCreationRequest creationRequestForAssetFromImageAtFileURL:url];
+    } completionHandler:^(BOOL success, NSError *error) {
+        if (success) axs_stealthcam_log(@"[相册] 照片已保存: %@", url.lastPathComponent);
+        else axs_stealthcam_log(@"[相册] 照片保存失败: %@", error.localizedDescription);
+    }];
+}
+
+- (void)saveVideoToLibrary:(NSURL *)url {
+    if (![self cfgBool:@"saveToPhotos" def:YES]) return;
+    @try {
+        PHAuthorizationStatus status = [PHPhotoLibrary authorizationStatus];
+        if (status == PHAuthorizationStatusNotDetermined) {
+            [PHPhotoLibrary requestAuthorization:^(PHAuthorizationStatus s) {
+                if (s == PHAuthorizationStatusAuthorized || s == PHAuthorizationStatusLimited) {
+                    [self performSaveVideo:url];
+                } else {
+                    axs_stealthcam_log(@"[相册] 未授权，视频仅保存到文件");
+                }
+            }];
+        } else if (status == PHAuthorizationStatusAuthorized || status == PHAuthorizationStatusLimited) {
+            [self performSaveVideo:url];
+        } else {
+            axs_stealthcam_log(@"[相册] 状态 %ld，视频仅保存到文件", (long)status);
+        }
+    } @catch (NSException *e) {
+        axs_stealthcam_log(@"[相册] 保存视频异常: %@", e.reason);
+    }
+}
+
+- (void)performSaveVideo:(NSURL *)url {
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        [PHAssetCreationRequest creationRequestForAssetFromVideoAtFileURL:url];
+    } completionHandler:^(BOOL success, NSError *error) {
+        if (success) axs_stealthcam_log(@"[相册] 视频已保存: %@", url.lastPathComponent);
+        else axs_stealthcam_log(@"[相册] 视频保存失败: %@", error.localizedDescription);
+    }];
+}
+
+#pragma mark - 反馈 / 状态广播
+
+- (void)fireHaptic {
+    if (![self cfgBool:@"hapticFeedback" def:YES]) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.feedbackGenerator impactOccurred];
+        [self.feedbackGenerator prepare];
+    });
+}
+
+- (void)broadcastState {
+    NSMutableDictionary *state = [NSMutableDictionary dictionary];
+    state[AxsStealthCamStateVideo] = @(self.axs_stealthcam_isVideoRecording);
+    state[AxsStealthCamStateAudio] = @(self.axs_stealthcam_isAudioRecording);
+    [state writeToFile:AxsStealthCamStatePath atomically:YES];
+    // Darwin 通知不携带 userInfo，CC 模块收到后读取状态文件。
+    CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(),
+        (__bridge CFStringRef)AxsStealthCamNotifyState, NULL, NULL, YES);
+}
+
+#pragma mark - 录像
+
+- (void)axs_stealthcam_startVideo {
+    dispatch_async(self.sessionQueue, ^{
+        [self innerStartVideo];
+    });
+}
+
+- (void)axs_stealthcam_stopVideo {
+    dispatch_async(self.sessionQueue, ^{
+        [self innerStopVideo];
+    });
+}
+
+- (void)axs_stealthcam_toggleVideo {
+    if (self.axs_stealthcam_isVideoRecording) [self axs_stealthcam_stopVideo];
+    else [self axs_stealthcam_startVideo];
+}
+
+- (void)innerStartVideo {
+    if (self.axs_stealthcam_isVideoRecording) {
+        axs_stealthcam_log(@"[video] 已在录制，忽略重复启动");
+        return;
+    }
+    if (![self cfgBool:@"recordVideo" def:YES]) {
+        axs_stealthcam_log(@"[video] 录像功能已在设置中关闭");
+        return;
+    }
+    if (![self ensureVideoPermission]) return;
+
+    BOOL recordAudio = [self cfgBool:@"recordAudio" def:YES];
+    if (recordAudio && ![self ensureAudioPermission]) recordAudio = NO;
+
+    if (![self setupSessionWithMovieOutput:YES recordAudio:recordAudio]) return;
+
+    [self.session startRunning];
+    if (!self.session.isRunning) {
+        axs_stealthcam_log(@"[video] session 未进入 running");
+        [self teardownSession];
+        return;
+    }
+
+    NSURL *url = [self outputURLForType:@"video" ext:@"mov"];
+    self.currentVideoURL = url;
+    [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
+    self.axs_stealthcam_isVideoRecording = YES;
+    axs_stealthcam_log(@"[video] 开始录制: %@", url.path);
+    [self fireHaptic];
+    [self broadcastState];
+}
+
+- (void)innerStopVideo {
+    if (!self.axs_stealthcam_isVideoRecording) {
+        axs_stealthcam_log(@"[video] 当前未在录制，忽略停止");
+        return;
+    }
+    self.axs_stealthcam_isVideoRecording = NO;
+    [self disableTorchForDevice:self.videoInput.device];
+    if (self.movieOutput.isRecording) [self.movieOutput stopRecording];
+    axs_stealthcam_log(@"[video] 停止录制，等待文件收尾");
+    [self fireHaptic];
+    [self broadcastState];
+    // 兜底：若 delegate 因异常未回调，5 秒后强制拆除会话。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), self.sessionQueue, ^{
+        if (self.session) [self teardownSession];
+    });
+}
+
+#pragma mark - 拍照
+
+- (void)axs_stealthcam_capturePhoto {
+    dispatch_async(self.sessionQueue, ^{
+        [self innerCapturePhoto];
+    });
+}
+
+- (void)innerCapturePhoto {
+    if (![self cfgBool:@"recordPhoto" def:YES]) {
+        axs_stealthcam_log(@"[photo] 拍照功能已在设置中关闭");
+        return;
+    }
+    if (![self ensureVideoPermission]) return;
+
+    if (self.axs_stealthcam_isVideoRecording && self.photoOutput) {
+        // 录像中复用当前 session 的拍照输出。
+        [self capturePhotoNow];
+        return;
+    }
+
+    // 非录像状态：临时搭建一个仅拍照的 session。
+    if (self.session) [self teardownSession];
+    if (![self setupSessionWithMovieOutput:NO recordAudio:NO]) return;
+    [self.session startRunning];
+    if (!self.session.isRunning) {
+        axs_stealthcam_log(@"[photo] session 未进入 running");
+        [self teardownSession];
+        return;
+    }
+    self.photoTemporary = YES;
+    [self capturePhotoNow];
+}
+
+- (void)capturePhotoNow {
+    if (!self.photoOutput) {
+        axs_stealthcam_log(@"[photo] photoOutput 不存在");
+        return;
+    }
+    self.lastPhotoURL = [self outputURLForType:@"photo" ext:@"jpg"];
+    AVCapturePhotoSettings *settings = [AVCapturePhotoSettings photoSettings];
+    settings.flashMode = AVCaptureFlashModeOff;
+    if ([self.photoOutput respondsToSelector:@selector(setPhotoQualityPrioritization:)]) {
+        self.photoOutput.photoQualityPrioritization = AVCapturePhotoQualityPrioritizationBalanced;
+    }
+    [self.photoOutput capturePhotoWithSettings:settings delegate:self];
+    axs_stealthcam_log(@"[photo] 触发拍照: %@", self.lastPhotoURL.path);
+}
+
+#pragma mark - 纯录音
+
+- (void)axs_stealthcam_startAudio {
+    dispatch_async(self.sessionQueue, ^{
+        [self innerStartAudio];
+    });
+}
+
+- (void)axs_stealthcam_stopAudio {
+    dispatch_async(self.sessionQueue, ^{
+        [self innerStopAudio];
+    });
+}
+
+- (void)axs_stealthcam_toggleAudio {
+    if (self.axs_stealthcam_isAudioRecording) [self axs_stealthcam_stopAudio];
+    else [self axs_stealthcam_startAudio];
+}
+
+- (void)innerStartAudio {
+    if (self.axs_stealthcam_isAudioRecording) {
+        axs_stealthcam_log(@"[audio] 已在录音，忽略重复启动");
+        return;
+    }
+    if (![self ensureAudioPermission]) return;
+    if (![self activateAudioSessionForRecording:YES]) return;
+
+    NSURL *url = [self outputURLForType:@"audio" ext:@"m4a"];
+    NSError *error = nil;
+    NSDictionary *settings = @{
+        AVFormatIDKey: @(kAudioFormatMPEG4AAC),
+        AVSampleRateKey: @44100.0,
+        AVNumberOfChannelsKey: @2,
+        AVEncoderAudioQualityKey: @(AVAudioQualityHigh),
+        AVEncoderBitRateKey: @128000,
+    };
+    AVAudioRecorder *recorder = [[AVAudioRecorder alloc] initWithURL:url settings:settings error:&error];
+    if (error || !recorder) {
+        axs_stealthcam_log(@"[audio] 创建录音器失败: %@", error.localizedDescription);
+        return;
+    }
+    recorder.delegate = self;
+    [recorder prepareToRecord];
+    if (![recorder record]) {
+        axs_stealthcam_log(@"[audio] record 启动失败");
+        return;
+    }
+    self.audioRecorder = recorder;
+    self.axs_stealthcam_isAudioRecording = YES;
+    axs_stealthcam_log(@"[audio] 开始录音: %@", url.path);
+    [self fireHaptic];
+    [self broadcastState];
+}
+
+- (void)innerStopAudio {
+    if (!self.axs_stealthcam_isAudioRecording) {
+        axs_stealthcam_log(@"[audio] 当前未在录音，忽略停止");
+        return;
+    }
+    self.axs_stealthcam_isAudioRecording = NO;
+    [self.audioRecorder stop];
+    axs_stealthcam_log(@"[audio] 停止录音");
+    [self fireHaptic];
+    [self broadcastState];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), self.sessionQueue, ^{
+        self.audioRecorder = nil;
+        [self deactivateAudioSessionIfIdle];
+    });
+}
+
+#pragma mark - stopRunning 拦截判断
+
+- (BOOL)axs_stealthcam_ownsSession:(AVCaptureSession *)session {
+    return session != nil && session == self.session;
+}
+
+- (BOOL)axs_stealthcam_shouldBlockStopRunningForSession:(AVCaptureSession *)session {
+    if (session != self.session) return NO;          // 非本引擎会话，放行（不影响系统相机等）
+    if (self.tearingDown) return NO;                  // 本引擎主动拆除，放行
+    if (![self cfgBool:@"lockScreenRecord" def:YES]) return NO;
+    return self.axs_stealthcam_isVideoRecording || self.photoTemporary;
+}
+
+#pragma mark - AVCapturePhotoCaptureDelegate
+
+- (void)captureOutput:(AVCapturePhotoOutput *)output
+didFinishProcessingPhoto:(AVCapturePhoto *)photo
+                error:(NSError *)error {
+    if (error) {
+        axs_stealthcam_log(@"[photo] 拍照失败: %@", error.localizedDescription);
+        return;
+    }
+    NSData *data = [photo fileDataRepresentation];
+    NSURL *url = self.lastPhotoURL;
+    if (!url) url = [self outputURLForType:@"photo" ext:@"jpg"];
+    if (data) {
+        [data writeToURL:url atomically:YES];
+        axs_stealthcam_log(@"[photo] 已保存: %@ (%lu bytes)", url.path, (unsigned long)data.length);
+        [self saveImageToLibrary:url];
+    } else {
+        axs_stealthcam_log(@"[photo] 照片数据为空");
+    }
+    [self fireHaptic];
+    if (self.photoTemporary) {
+        dispatch_async(self.sessionQueue, ^{
+            [self teardownSession];
+        });
+    }
+}
+
+#pragma mark - AVCaptureFileOutputRecordingDelegate
+
+- (void)captureOutput:(AVCaptureFileOutput *)output
+didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
+      fromConnections:(NSArray<AVCaptureConnection *> *)connections
+                error:(NSError *)error {
+    if (error) {
+        axs_stealthcam_log(@"[video] 录制结束带错误: %@", error.localizedDescription);
+    } else {
+        axs_stealthcam_log(@"[video] 文件已完成: %@", outputFileURL.path);
+        [self saveVideoToLibrary:outputFileURL];
+    }
+    dispatch_async(self.sessionQueue, ^{
+        [self teardownSession];
+    });
+}
+
+#pragma mark - AVAudioRecorderDelegate
+
+- (void)audioRecorderDidFinishRecording:(AVAudioRecorder *)recorder successfully:(BOOL)flag {
+    axs_stealthcam_log(@"[audio] 录音完成 success=%d", flag);
+}
+
+@end

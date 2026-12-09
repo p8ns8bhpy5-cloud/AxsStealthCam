@@ -1,0 +1,12 @@
+Package: com.axs.stealthcam
+Name: 隐拍相机
+Version: 5.2.0
+Architecture: iphoneos-arm64
+Description: 后台/锁屏静默拍照、录像与录音的隐私相机
+Maintainer: Axs
+Author: Axs
+Section: Axs-Tweaks
+Depends: mobilesubstrate (>= 0.9.5000) | ellekit (>= 0.1), preferenceloader
+Recommends: com.opa334.ccsupport
+Icon: https://axs66.github.io/pro/icon/stealthcam.png
+Sileodepiction: https://axs66.github.io/pro/sileodepiction/stealthcam/js.json
