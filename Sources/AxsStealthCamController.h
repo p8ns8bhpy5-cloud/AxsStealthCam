@@ -10,3 +10,9 @@
 + (void)axs_stealthcam_install;
 
 @end
+
+// 相机策略补丁（v12）：hook Celestial 私有监控类吞掉后台状态上报 +
+// ReplayKit hasBackgroundCameraAccess=YES。私有类惰性加载，此函数可反复调用
+// （每个补丁点独立记录命中状态，全部命中后自动跳过）。Recorder 在每次
+// 建会话/收到打断时调用，保证会话 startRunning 前补丁就位。
+void axs_stealthcam_installPolicyPatch(void);

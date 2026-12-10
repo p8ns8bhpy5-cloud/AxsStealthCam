@@ -1,5 +1,6 @@
 #import "AxsStealthCamRecorder.h"
 #import "AxsStealthCamConfig.h"
+#import "AxsStealthCamController.h"
 #import "AxsStealthCamTrace.h"
 #import "AxsStealthCamCommon.h"
 #import <UIKit/UIKit.h>
@@ -193,6 +194,9 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
 // startRunning 重试（相机可能被短暂占用；重试间隔 0.5 秒，共 3 次）。
 - (BOOL)axs_tryStartRunning:(NSString *)tag {
     for (int attempt = 1; attempt <= 3; attempt++) {
+        // v12：每次尝试前补装策略补丁。私有监控类随 Celestial 惰性加载，
+        // 第一次建会话会强制其注册进 runtime，此后的尝试即可命中。
+        axs_stealthcam_installPolicyPatch();
         [self.session startRunning];
         if (self.session.isRunning) {
             if (attempt > 1) axs_stealthcam_log(@"[%@] 第 %d 次尝试进入 running 成功", tag, attempt);

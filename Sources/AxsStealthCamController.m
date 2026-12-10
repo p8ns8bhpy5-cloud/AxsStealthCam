@@ -40,8 +40,13 @@ static BOOL axs_stealthcam_isCaptureExecutor(void) {
 //  全部用 objc/runtime 手工替换实现，不依赖 CydiaSubstrate。
 // =============================================================================
 
-static BOOL axs_stealthcam_policyPatchInstalled = NO;
 static BOOL axs_stealthcam_policyPatchLogged = NO;
+
+// 每个补丁点独立记录是否已挂接（0-4）：私有类为惰性加载，必须可反复重试。
+static BOOL axs_stealthcam_patchHit[5] = {NO, NO, NO, NO, NO};
+static int  axs_stealthcam_patchRetryCount = 0;
+
+void axs_stealthcam_installPolicyPatch(void);  // 供 Recorder 在会话建立后调用（见头文件声明）
 
 static void axs_stealthcam_policyPatchSwallow(id self, SEL _cmd, id condition, id newValue) {
     // 吞掉状态更新：不调用原实现，相机服务器端不知晓客户端状态变化。
@@ -56,55 +61,66 @@ static BOOL axs_stealthcam_policyPatchHasBgAccess(id self, SEL _cmd) {
     return YES;
 }
 
-// 对单个类的单个实例方法做 IMP 替换。成功返回 YES。
+// 对单个类的单个方法做 IMP 替换（先试实例方法，再试类方法）。成功返回 YES。
 static BOOL axs_stealthcam_patchMethod(const char *clsName, const char *selName, IMP newImp) {
     Class cls = objc_getClass(clsName);
     if (!cls) {
-        axs_stealthcam_log(@"[patch] ✘ 未找到类 %s（框架尚未加载）", clsName);
-        return NO;
+        return NO;  // 惰性加载：静默返回，等待下次重试（避免日志刷屏）
     }
     SEL sel = sel_registerName(selName);
     Method method = class_getInstanceMethod(cls, sel);
+    BOOL isClassMethod = NO;
     if (!method) {
-        axs_stealthcam_log(@"[patch] ✘ %s 缺少方法 %s", clsName, selName);
+        method = class_getClassMethod(cls, sel);
+        isClassMethod = YES;
+    }
+    if (!method) {
+        if (!axs_stealthcam_policyPatchLogged) {
+            axs_stealthcam_policyPatchLogged = YES;
+            axs_stealthcam_log(@"[patch] %s 存在但缺少方法 %s（实例+类方法均无）", clsName, selName);
+        }
         return NO;
     }
     method_setImplementation(method, newImp);
-    axs_stealthcam_log(@"[patch] ✔ %s -> %s 已挂接", clsName, selName);
+    axs_stealthcam_log(@"[patch] ✔ %s -> %s (%s) 已挂接",
+        clsName, selName, isClassMethod ? "类方法" : "实例方法");
     return YES;
 }
 
-static void axs_stealthcam_installPolicyPatch(void) {
-    if (axs_stealthcam_policyPatchInstalled) return;
+void axs_stealthcam_installPolicyPatch(void) {
     if (NSClassFromString(@"SpringBoard") == nil) {
         return;  // 仅 SpringBoard 进程安装（v12 起 SB 就是执行进程）
     }
+    if (axs_stealthcam_patchHit[0] && axs_stealthcam_patchHit[1] && axs_stealthcam_patchHit[2]
+        && axs_stealthcam_patchHit[3] && axs_stealthcam_patchHit[4]) {
+        return;  // 全部命中，无需再试
+    }
+    axs_stealthcam_patchRetryCount++;
 
+    // Fig 采集客户端状态监控：吞掉后台状态上报。
     const char *monitorClasses[] = {
-        "FigCaptureClientSessionMonitor",
-        "FigCaptureClientSessionMonitorClient",
-        "FigCaptureClientApplicationStateMonitorClient",
+        "FigCaptureClientSessionMonitor",            // slot 0
+        "FigCaptureClientSessionMonitorClient",      // slot 1
+        "FigCaptureClientApplicationStateMonitorClient", // slot 2
     };
-    int ok = 0;
-    for (unsigned long i = 0; i < sizeof(monitorClasses) / sizeof(monitorClasses[0]); i++) {
-        if (axs_stealthcam_patchMethod(monitorClasses[i],
-                                       "_updateClientStateCondition:newValue:",
-                                       (IMP)axs_stealthcam_policyPatchSwallow)) {
-            ok++;
-        }
+    for (int i = 0; i < 3; i++) {
+        if (axs_stealthcam_patchHit[i]) continue;
+        axs_stealthcam_patchHit[i] = axs_stealthcam_patchMethod(monitorClasses[i],
+            "_updateClientStateCondition:newValue:",
+            (IMP)axs_stealthcam_policyPatchSwallow);
+    }
+    // ReplayKit：声明后台相机权限。
+    const char *rpClasses[] = { "RPSystemRecordSession", "RPRecordingManager" };  // slot 3/4
+    for (int i = 0; i < 2; i++) {
+        if (axs_stealthcam_patchHit[3 + i]) continue;
+        axs_stealthcam_patchHit[3 + i] = axs_stealthcam_patchMethod(rpClasses[i],
+            "hasBackgroundCameraAccess",
+            (IMP)axs_stealthcam_policyPatchHasBgAccess);
     }
 
-    const char *rpClasses[] = { "RPSystemRecordSession", "RPRecordingManager" };
-    for (unsigned long i = 0; i < sizeof(rpClasses) / sizeof(rpClasses[0]); i++) {
-        if (axs_stealthcam_patchMethod(rpClasses[i],
-                                       "hasBackgroundCameraAccess",
-                                       (IMP)axs_stealthcam_policyPatchHasBgAccess)) {
-            ok++;
-        }
-    }
-
-    axs_stealthcam_policyPatchInstalled = YES;
-    axs_stealthcam_log(@"[patch] 策略补丁安装完成，命中 %d/5 处", ok);
+    int ok = axs_stealthcam_patchHit[0] + axs_stealthcam_patchHit[1] + axs_stealthcam_patchHit[2]
+           + axs_stealthcam_patchHit[3] + axs_stealthcam_patchHit[4];
+    axs_stealthcam_log(@"[patch] 第 %d 次补装：命中 %d/5", axs_stealthcam_patchRetryCount, ok);
 }
 
 static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *observer,
@@ -380,7 +396,7 @@ static void axs_stealthcam_installVolumeHooks(void) {
             } @catch (NSException *e) {
                 axs_stealthcam_log(@"[install] 音量键挂接段异常: %@", e.reason);
             }
-            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v12-SB特权采集，录像=录像专用）",
+            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v12.1-SB特权采集+惰性补丁重试）",
                 axs_stealthcam_isCaptureExecutor() ? @"守护进程（v12 起不执行录像）" : @"SpringBoard（采集执行进程）");
             // postinst 标记：确认 dpkg 是否执行过安装脚本（曾尝试重启 mediaserverd）。
             NSDictionary *pm = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/StealthCam.postinst"];
