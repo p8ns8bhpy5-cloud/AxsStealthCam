@@ -10,12 +10,9 @@ fix_deb_owner.py — 越狱 deb 打包后处理（AxsStealthCam 通用版）。
    fakeroot/fauxsu 时会以构建用户(uid=501)运行 dm.pl，导致 deb 内属主为
    501:20；越狱包规范应为 root:wheel，个别注入器/安装器可能拒绝加载。
 
-2) 注入目录迁移：把传统
-   var/jb/Library/MobileSubstrate/DynamicLibraries/<name>.dylib|.plist
-   迁移到 var/jb/usr/lib/TweakInject/。
-   目标环境 NathanLR 半越狱 + ElleKit 只扫描 TweakInject（崩溃日志实证其
-   加载的全部 tweak 均位于该目录）。PreferenceBundles / PreferenceLoader /
-   ControlCenter/Bundles 等其它文件保持原路径不变。
+2) v11 起取消路径迁移：dylib/plist 保持 Theos 原始安装路径
+   var/jb/Library/MobileSubstrate/DynamicLibraries/ —— 与 K2gecamen 完全一致
+   （1:1 对标其安装方式，不再改写到 TweakInject）。
 
 不改变压缩格式（Theos rootless 产物为 control.tar.gz + data.tar.lzma，
 lzma 已在目标设备验证可安装），仅解析 ar、解压 tar、迁移路径、归零属主、
@@ -35,12 +32,7 @@ AR_MAGIC = b"!<arch>\n"
 AR_FMAG = b"`\n"
 
 DYN_DIR = "var/jb/Library/MobileSubstrate/DynamicLibraries/"
-TWEAK_DIR = "var/jb/usr/lib/TweakInject/"
-
-# 迁移后需要确保存在的目录（dpkg 通常会自动建父目录，这里显式补齐以保证权限规范）。
-ENSURE_DIRS = [
-    TWEAK_DIR,
-]
+# v11：不再迁移到 TweakInject，按 K2gecamen 的原始路径安装。
 
 # 安装后脚本：强制注入到 control.tar（./postinst，root:root 0755）。
 # 不依赖 Theos 对 layout/DEBIAN 的处理行为，保证 mediaserverd 重启逻辑一定生效。
@@ -121,22 +113,9 @@ def rewrite_tar(body: bytes, name: str):
     try:
         for member in src.getmembers():
             if is_data:
-                norm = _norm_name(member.name)
-                # 双路径兼容（v10.2）：K2gecamen 等成熟插件把 dylib/plist 放在
-                # 旧路径 var/jb/Library/MobileSubstrate/DynamicLibraries/。
-                # NathanLR v2 / Bootstrap 2.0 的守护进程注入可能只扫描旧路径，
-                # 而 ElleKit 主线只扫描 TweakInject —— 因此迁移的同时保留旧路径副本。
-                # 同类名双加载会被 ObjC runtime 去重（同名类只生效一份），
-                # 且 install 走 dispatch_once，双实例不产生双份行为。
-                if norm.startswith(DYN_DIR):
-                    base = norm[len(DYN_DIR):]
-                    if "/" not in base and (base.endswith(".dylib") or base.endswith(".plist")):
-                        # 回退为单路径迁移（v10.2.1）：双路径在设备上
-                        # （DynamicLibraries 为 TweakInject 软链时）会触发 dpkg
-                        # 同文件双条目覆盖冲突，导致安装失败、包不进数据库。
-                        new_name = TWEAK_DIR + base
-                        member.name = new_name
-                        moved.append("%s -> %s" % (base, "TweakInject/" + base))
+                # v11：不做任何路径迁移——dylib/plist 保持在
+                # var/jb/Library/MobileSubstrate/DynamicLibraries/（与 K2 一致）。
+                pass
             else:
                 # control.tar：丢弃已有 postinst（若 Theos 生成过），稍后统一注入我们的版本。
                 if _norm_name(member.name) in ("postinst", "DEBIAN/postinst"):
@@ -153,20 +132,8 @@ def rewrite_tar(body: bytes, name: str):
             else:
                 dst.addfile(member)
 
-        # 仅 data.tar：补齐缺失的目标目录（root:wheel 755）。
-        if is_data:
-            for d in ENSURE_DIRS:
-                if d not in present_dirs:
-                    ti = tarfile.TarInfo(name=d)
-                    ti.type = tarfile.DIRTYPE
-                    ti.mode = 0o755
-                    ti.uid = 0
-                    ti.gid = 0
-                    ti.uname = "root"
-                    ti.gname = "root"
-                    ti.mtime = 0
-                    dst.addfile(ti)
-        else:
+        # v11：data.tar 不再补目录（保持 K2 原始布局，Theos 已建好全部目录）。
+        if not is_data:
             # control.tar：注入安装后脚本（重启 mediaserverd/cameracaptured/SpringBoard）。
             content = _load_postinst_bytes()
             ti = tarfile.TarInfo(name=POSTINST_NAME)

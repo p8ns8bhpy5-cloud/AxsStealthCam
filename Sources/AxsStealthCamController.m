@@ -295,7 +295,7 @@ static void axs_stealthcam_installVolumeHooks(void) {
             } @catch (NSException *e) {
                 axs_stealthcam_log(@"[install] 音量键挂接段异常: %@", e.reason);
             }
-            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v10.2.2，双进程竞争录像，角色=%@）",
+            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v11-K2同款安装，双进程竞争录像，角色=%@）",
                 axs_stealthcam_isCaptureExecutor() ? @"采集守护进程" : @"SpringBoard",
                 axs_stealthcam_isCaptureExecutor() ? @"执行器" : @"UI");
             // postinst 标记：确认 dpkg 是否执行过安装脚本（曾尝试重启 mediaserverd）。
