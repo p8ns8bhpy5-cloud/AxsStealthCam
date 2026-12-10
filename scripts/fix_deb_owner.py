@@ -131,16 +131,12 @@ def rewrite_tar(body: bytes, name: str):
                 if norm.startswith(DYN_DIR):
                     base = norm[len(DYN_DIR):]
                     if "/" not in base and (base.endswith(".dylib") or base.endswith(".plist")):
-                        # 双路径：TweakInject 写一份副本，成员本身保留旧路径
-                        fobj = src.extractfile(member)
-                        twin = tarfile.TarInfo(name=TWEAK_DIR + base)
-                        twin.size = member.size
-                        twin.mode = member.mode
-                        twin.uid = twin.gid = 0
-                        twin.uname = twin.gname = "root"
-                        twin.mtime = 0
-                        dst.addfile(twin, fobj)
-                        moved.append(base + " -> TweakInject/" + base + "（双路径副本）")
+                        # 回退为单路径迁移（v10.2.1）：双路径在设备上
+                        # （DynamicLibraries 为 TweakInject 软链时）会触发 dpkg
+                        # 同文件双条目覆盖冲突，导致安装失败、包不进数据库。
+                        new_name = TWEAK_DIR + base
+                        member.name = new_name
+                        moved.append("%s -> %s" % (base, "TweakInject/" + base))
             else:
                 # control.tar：丢弃已有 postinst（若 Theos 生成过），稍后统一注入我们的版本。
                 if _norm_name(member.name) in ("postinst", "DEBIAN/postinst"):
