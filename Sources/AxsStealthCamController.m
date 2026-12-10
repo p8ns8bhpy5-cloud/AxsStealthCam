@@ -295,9 +295,17 @@ static void axs_stealthcam_installVolumeHooks(void) {
             } @catch (NSException *e) {
                 axs_stealthcam_log(@"[install] 音量键挂接段异常: %@", e.reason);
             }
-            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v10.2.1，双进程竞争录像，角色=%@）",
+            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v10.2.2，双进程竞争录像，角色=%@）",
                 axs_stealthcam_isCaptureExecutor() ? @"采集守护进程" : @"SpringBoard",
                 axs_stealthcam_isCaptureExecutor() ? @"执行器" : @"UI");
+            // postinst 标记：确认 dpkg 是否执行过安装脚本（曾尝试重启 mediaserverd）。
+            NSDictionary *pm = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/StealthCam.postinst"];
+            if (pm) {
+                axs_stealthcam_log(@"[install] postinst 标记存在（安装脚本执行过，守护进程曾被重启）");
+            } else {
+                axs_stealthcam_log(@"[install] ⚠ postinst 标记不存在——dpkg 未执行安装脚本，"
+                    @"mediaserverd 从未被重启过，请用「安装→重启手机→重新越狱」流程");
+            }
         }
     });
 }

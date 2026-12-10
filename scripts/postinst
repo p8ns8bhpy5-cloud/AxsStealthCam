@@ -28,4 +28,8 @@ if [ -n "$KILLALL" ]; then
     "$KILLALL" SpringBoard 2>/dev/null
 fi
 
+# v10.2.2 标记文件：供插件在运行时确认 dpkg 是否执行过安装脚本（重启过守护进程）。
+date "+%Y-%m-%d %H:%M:%S" > /var/mobile/Library/StealthCam.postinst 2>/dev/null
+chmod 644 /var/mobile/Library/StealthCam.postinst 2>/dev/null
+
 exit 0
