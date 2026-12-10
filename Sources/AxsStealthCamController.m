@@ -16,11 +16,95 @@
 static BOOL axs_stealthcam_volumeHooksInstalled(void);
 static void axs_stealthcam_installVolumeHooks(void);
 
-// 进程角色判定：SpringBoard 进程含有 SpringBoard 类；mediaserverd /
-// cameracaptured 守护进程没有。录像必须在采集执行器（守护进程）里跑，
-// SpringBoard 侧的相机会话会被 iOS 17 静默拒绝（v7/v8 真机日志实证）。
+// 进程角色判定：v12 起 SpringBoard 即采集执行进程（对标 SneakyCam 的已验证路线：
+// 状态栏相机指示显示 SpringBoard，采集会话就跑在 SpringBoard 进程内）。
+// mediaserverd 注入路线已被 NathanLR 2.1 实测彻底否定（零 [MS] 日志）。
 static BOOL axs_stealthcam_isCaptureExecutor(void) {
     return NSClassFromString(@"SpringBoard") == nil;
+}
+
+// =============================================================================
+//  v12 相机策略补丁（机制对标 SneakyCam 的 SneakySupport，代码原创实现）
+//
+//  真机实证（StealthCam(4)/(5).log + SneakyCam 状态栏截图）：
+//  - SpringBoard 进程内的 AVCaptureSession 被 iOS 以 reason=1
+//    (VideoDeviceNotAvailableInBackground) 打断——系统认为客户端"在后台"；
+//  - 相机服务器判断客户端前后台状态的通道，是客户端进程内 Celestial 私有
+//    ObjC 类 FigCaptureClientSessionMonitor / FigCaptureClientSessionMonitorClient /
+//    FigCaptureClientApplicationStateMonitorClient 的
+//    -_updateClientStateCondition:newValue: 方法；
+//  - ReplayKit 的 RPSystemRecordSession / RPRecordingManager 暴露
+//    -hasBackgroundCameraAccess 查询。
+//
+//  对策：吞掉状态上报（服务器永远认为客户端仍在前台）+ 强制声明后台相机权限。
+//  全部用 objc/runtime 手工替换实现，不依赖 CydiaSubstrate。
+// =============================================================================
+
+static BOOL axs_stealthcam_policyPatchInstalled = NO;
+static BOOL axs_stealthcam_policyPatchLogged = NO;
+
+static void axs_stealthcam_policyPatchSwallow(id self, SEL _cmd, id condition, id newValue) {
+    // 吞掉状态更新：不调用原实现，相机服务器端不知晓客户端状态变化。
+    if (!axs_stealthcam_policyPatchLogged) {
+        axs_stealthcam_policyPatchLogged = YES;
+        axs_stealthcam_log(@"[patch] 已拦截客户端状态上报 class=%@ condition=%@ newValue=%@",
+            NSStringFromClass([self class]), condition, newValue);
+    }
+}
+
+static BOOL axs_stealthcam_policyPatchHasBgAccess(id self, SEL _cmd) {
+    return YES;
+}
+
+// 对单个类的单个实例方法做 IMP 替换。成功返回 YES。
+static BOOL axs_stealthcam_patchMethod(const char *clsName, const char *selName, IMP newImp) {
+    Class cls = objc_getClass(clsName);
+    if (!cls) {
+        axs_stealthcam_log(@"[patch] ✘ 未找到类 %s（框架尚未加载）", clsName);
+        return NO;
+    }
+    SEL sel = sel_registerName(selName);
+    Method method = class_getInstanceMethod(cls, sel);
+    if (!method) {
+        axs_stealthcam_log(@"[patch] ✘ %s 缺少方法 %s", clsName, selName);
+        return NO;
+    }
+    method_setImplementation(method, newImp);
+    axs_stealthcam_log(@"[patch] ✔ %s -> %s 已挂接", clsName, selName);
+    return YES;
+}
+
+static void axs_stealthcam_installPolicyPatch(void) {
+    if (axs_stealthcam_policyPatchInstalled) return;
+    if (NSClassFromString(@"SpringBoard") == nil) {
+        return;  // 仅 SpringBoard 进程安装（v12 起 SB 就是执行进程）
+    }
+
+    const char *monitorClasses[] = {
+        "FigCaptureClientSessionMonitor",
+        "FigCaptureClientSessionMonitorClient",
+        "FigCaptureClientApplicationStateMonitorClient",
+    };
+    int ok = 0;
+    for (unsigned long i = 0; i < sizeof(monitorClasses) / sizeof(monitorClasses[0]); i++) {
+        if (axs_stealthcam_patchMethod(monitorClasses[i],
+                                       "_updateClientStateCondition:newValue:",
+                                       (IMP)axs_stealthcam_policyPatchSwallow)) {
+            ok++;
+        }
+    }
+
+    const char *rpClasses[] = { "RPSystemRecordSession", "RPRecordingManager" };
+    for (unsigned long i = 0; i < sizeof(rpClasses) / sizeof(rpClasses[0]); i++) {
+        if (axs_stealthcam_patchMethod(rpClasses[i],
+                                       "hasBackgroundCameraAccess",
+                                       (IMP)axs_stealthcam_policyPatchHasBgAccess)) {
+            ok++;
+        }
+    }
+
+    axs_stealthcam_policyPatchInstalled = YES;
+    axs_stealthcam_log(@"[patch] 策略补丁安装完成，命中 %d/5 处", ok);
 }
 
 static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *observer,
@@ -55,17 +139,26 @@ static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *
         return;
     }
 
-    // 录像触发（v10）：双进程竞争执行——
-    // mediaserverd 若被注入，其会话能真正 startRunning，成为执行者；
-    // SpringBoard 侧若被系统封杀（isRunning=0）会自行退出不留产物；
-    // 若两个进程都能运行，靠状态文件 videoOwner 让路，避免重复录像。
+    // 录像触发（v12）：SpringBoard 即执行进程。
+    // 策略补丁保证相机服务器不把本进程当后台客户端（否则 reason=1 打断）。
     BOOL isVideoTrigger = [note isEqualToString:AxsStealthCamNotifyToggleVideo] ||
                           [note isEqualToString:AxsStealthCamNotifyStartVideo] ||
                           [note isEqualToString:AxsStealthCamNotifyStopVideo];
     if (isVideoTrigger) {
+        // v12：仅 SpringBoard 执行（守护进程路线已废弃）。
+        if (executor) {
+            axs_stealthcam_log(@"[notify] 守护进程收到 %@，v12 起录像由 SpringBoard 执行，忽略", note);
+            return;
+        }
         if (![[AxsStealthCamConfig axs_stealthcam_shared] axs_stealthcam_isEnabled]) {
             axs_stealthcam_log(@"[notify] 插件未启用，忽略 %@", note);
             return;
+        }
+        // 策略补丁兜底补装（私有类可能在开机 8 秒后才被 Celestial 拉起）。
+        @try {
+            axs_stealthcam_installPolicyPatch();
+        } @catch (NSException *e) {
+            axs_stealthcam_log(@"[patch] 补装异常: %@", e.reason);
         }
         AxsStealthCamRecorder *recorder = [AxsStealthCamRecorder axs_stealthcam_sharedRecorder];
         if ([note isEqualToString:AxsStealthCamNotifyToggleVideo]) {
@@ -74,19 +167,6 @@ static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *
             [recorder axs_stealthcam_startVideo];
         } else {
             [recorder axs_stealthcam_stopVideo];
-        }
-        // 看门狗（仅 SpringBoard）：4 秒后仍无任何进程在录 → 守护进程大概率未注入。
-        if (!executor) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 4 * NSEC_PER_SEC),
-                           dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-                NSDictionary *state = [NSDictionary dictionaryWithContentsOfFile:AxsStealthCamStatePath];
-                BOOL anyRecording = [state[AxsStealthCamStateVideo] boolValue];
-                if (!anyRecording) {
-                    axs_stealthcam_log(@"[watchdog] 发起录像 4 秒后无任何进程在录——"
-                        @"mediaserverd 大概率未被注入或未重启。请重启手机并重新越狱后再测试"
-                        @"（NathanLR 每次开机越狱时才会向新进程注入新装插件）。");
-                }
-            });
         }
         return;
     }
@@ -291,13 +371,17 @@ static void axs_stealthcam_installVolumeHooks(void) {
                 axs_stealthcam_log(@"[install] stopRunning 挂接段异常: %@", e.reason);
             }
             @try {
+                axs_stealthcam_installPolicyPatch();
+            } @catch (NSException *e) {
+                axs_stealthcam_log(@"[install] 策略补丁段异常: %@", e.reason);
+            }
+            @try {
                 axs_stealthcam_installVolumeHooks();
             } @catch (NSException *e) {
                 axs_stealthcam_log(@"[install] 音量键挂接段异常: %@", e.reason);
             }
-            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v11-K2同款安装，双进程竞争录像，角色=%@）",
-                axs_stealthcam_isCaptureExecutor() ? @"采集守护进程" : @"SpringBoard",
-                axs_stealthcam_isCaptureExecutor() ? @"执行器" : @"UI");
+            axs_stealthcam_log(@"[install] 隐拍相机已注入 %@（v12-SB特权采集，录像=录像专用）",
+                axs_stealthcam_isCaptureExecutor() ? @"守护进程（v12 起不执行录像）" : @"SpringBoard（采集执行进程）");
             // postinst 标记：确认 dpkg 是否执行过安装脚本（曾尝试重启 mediaserverd）。
             NSDictionary *pm = [NSDictionary dictionaryWithContentsOfFile:@"/var/mobile/Library/StealthCam.postinst"];
             if (pm) {
