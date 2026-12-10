@@ -43,7 +43,7 @@ static BOOL axs_stealthcam_isCaptureExecutor(void) {
 static BOOL axs_stealthcam_policyPatchFirstSwallowLogged = NO;
 
 // 每个补丁点独立记录是否已挂接：未命中点可反复重试（幂等）。
-static BOOL axs_stealthcam_patchHit[6] = {NO, NO, NO, NO, NO, NO};
+static BOOL axs_stealthcam_patchHit[2] = {NO, NO};  // [0]=状态上报吞掉 [1]=后台权限强YES
 static int  axs_stealthcam_patchRetryCount = 0;
 
 void axs_stealthcam_installPolicyPatch(void);  // 供 Recorder 在会话建立后调用（见头文件声明）
@@ -88,29 +88,6 @@ static BOOL axs_stealthcam_policyPatchHasBgAccess(id self, SEL _cmd) {
     return YES;
 }
 
-// 对单个类的单个方法做 IMP 替换（先试实例方法，再试类方法）。成功返回 YES。
-static BOOL axs_stealthcam_patchMethod(const char *clsName, const char *selName, IMP newImp) {
-    Class cls = objc_getClass(clsName);
-    if (!cls) {
-        return NO;  // 类仍不存在：静默返回，等待下次重试（避免日志刷屏）
-    }
-    SEL sel = sel_registerName(selName);
-    Method method = class_getInstanceMethod(cls, sel);
-    BOOL isClassMethod = NO;
-    if (!method) {
-        method = class_getClassMethod(cls, sel);
-        isClassMethod = YES;
-    }
-    if (!method) {
-        axs_stealthcam_log(@"[patch] ✘ %s 存在但缺少方法 %s（实例+类方法均无）", clsName, selName);
-        return NO;
-    }
-    method_setImplementation(method, newImp);
-    axs_stealthcam_log(@"[patch] ✔ %s -> %s (%s) 已挂接",
-        clsName, selName, isClassMethod ? "类方法" : "实例方法");
-    return YES;
-}
-
 void axs_stealthcam_installPolicyPatch(void) {
     static dispatch_once_t loadOnce;
     dispatch_once(&loadOnce, ^{
@@ -118,51 +95,52 @@ void axs_stealthcam_installPolicyPatch(void) {
         axs_stealthcam_forceLoadFrameworks();
     });
     if (NSClassFromString(@"SpringBoard") == nil) return;
-    if (axs_stealthcam_patchHit[0] && axs_stealthcam_patchHit[1] && axs_stealthcam_patchHit[2]
-        && axs_stealthcam_patchHit[3] && axs_stealthcam_patchHit[4] && axs_stealthcam_patchHit[5]) {
-        return;  // 全部命中
+    if (axs_stealthcam_patchHit[0] && axs_stealthcam_patchHit[1]) {
+        return;  // 状态上报吞掉 + 后台权限强 YES 都已就位
     }
     axs_stealthcam_patchRetryCount++;
 
-    // 挂钩点 0：核心——吞掉 Fig 采集会话监控器的后台状态上报（Jamf/SneakyCam 同款）。
-    if (!axs_stealthcam_patchHit[0]) {
-        axs_stealthcam_patchHit[0] = axs_stealthcam_patchMethod(
-            "FigCaptureClientSessionMonitor",
-            "_updateClientStateCondition:newValue:",
-            (IMP)axs_stealthcam_policyPatchSwallow);
+    // v14：iOS 17 上 FigCaptureClientSessionMonitor 类已不存在（真机日志实证），
+    // Apple 论坛的 iOS 17 sysdiagnose 显示状态上报宿主已变为
+    // FigCaptureClientApplicationStateMonitor 等变体。因此不再写死类名，
+    // 改为扫描进程内全部 FigCaptureClient* 类：凡实现目标方法的全部挂接
+    // （这正好覆盖 SneakySupport 挂钩点 1/2/3 的 Monitor/MonitorClient/Client 全部变体）。
+    unsigned int count = 0;
+    Class *classes = objc_copyClassList(&count);
+    if (!classes) return;
+    SEL condSel = sel_registerName("_updateClientStateCondition:newValue:");
+    SEL bgSel = sel_registerName("hasBackgroundCameraAccess");
+    NSMutableArray<NSString *> *seen = [NSMutableArray array];
+    for (unsigned int i = 0; i < count; i++) {
+        const char *name = class_getName(classes[i]);
+        const char *p = strstr(name, "FigCaptureClient");
+        if (!p) continue;
+        [seen addObject:[NSString stringWithUTF8String:name]];
+        if (!axs_stealthcam_patchHit[0]) {
+            Method m = class_getInstanceMethod(classes[i], condSel);
+            if (m) {
+                method_setImplementation(m, (IMP)axs_stealthcam_policyPatchSwallow);
+                axs_stealthcam_patchHit[0] = YES;
+                axs_stealthcam_log(@"[patch] ✔ %@ -> _updateClientStateCondition:newValue: 已吞掉",
+                    [NSString stringWithUTF8String:name]);
+            }
+        }
+        if (!axs_stealthcam_patchHit[1]) {
+            Method m = class_getInstanceMethod(classes[i], bgSel);
+            if (m) {
+                method_setImplementation(m, (IMP)axs_stealthcam_policyPatchHasBgAccess);
+                axs_stealthcam_patchHit[1] = YES;
+                axs_stealthcam_log(@"[patch] ✔ %@ -> hasBackgroundCameraAccess 强 YES",
+                    [NSString stringWithUTF8String:name]);
+            }
+        }
     }
-    // 挂钩点 1/2：Fig 客户端监控器的后台相机权限查询 → 永远 YES。
-    if (!axs_stealthcam_patchHit[1]) {
-        axs_stealthcam_patchHit[1] = axs_stealthcam_patchMethod(
-            "FigCaptureClientSessionMonitorClient",
-            "hasBackgroundCameraAccess",
-            (IMP)axs_stealthcam_policyPatchHasBgAccess);
-    }
-    if (!axs_stealthcam_patchHit[2]) {
-        axs_stealthcam_patchHit[2] = axs_stealthcam_patchMethod(
-            "FigCaptureClientApplicationStateMonitorClient",
-            "hasBackgroundCameraAccess",
-            (IMP)axs_stealthcam_policyPatchHasBgAccess);
-    }
-    // 挂钩点 3/4：ReplayKit 后台相机权限 → 永远 YES。
-    if (!axs_stealthcam_patchHit[3]) {
-        axs_stealthcam_patchHit[3] = axs_stealthcam_patchMethod(
-            "RPSystemRecordSession", "hasBackgroundCameraAccess",
-            (IMP)axs_stealthcam_policyPatchHasBgAccess);
-    }
-    if (!axs_stealthcam_patchHit[4]) {
-        axs_stealthcam_patchHit[4] = axs_stealthcam_patchMethod(
-            "RPRecordingManager", "hasBackgroundCameraAccess",
-            (IMP)axs_stealthcam_policyPatchHasBgAccess);
-    }
-    // 挂钩点 5：Fig 会话监控器存在与否的兜底重试位（与 0 同方法，防子类分发）。
-    if (!axs_stealthcam_patchHit[5]) {
-        axs_stealthcam_patchHit[5] = axs_stealthcam_patchHit[0];
-    }
-
-    int ok = axs_stealthcam_patchHit[0] + axs_stealthcam_patchHit[1] + axs_stealthcam_patchHit[2]
-           + axs_stealthcam_patchHit[3] + axs_stealthcam_patchHit[4];
-    axs_stealthcam_log(@"[patch] 第 %d 次补装：命中 %d/5", axs_stealthcam_patchRetryCount, ok);
+    free(classes);
+    // 兜底：即使类清单为空也要留痕，方便判断扫描时机问题。
+    axs_stealthcam_log(@"[patch] 第 %d 次扫描：FigCaptureClient* 类=[%@] 状态上报=%d 后台权限=%d",
+        axs_stealthcam_patchRetryCount,
+        seen.count ? [seen componentsJoinedByString:@", "] : @"（空）",
+        (int)axs_stealthcam_patchHit[0], (int)axs_stealthcam_patchHit[1]);
 }
 
 static void axs_stealthcam_notifyObserver(CFNotificationCenterRef center, void *observer,
