@@ -122,13 +122,25 @@ def rewrite_tar(body: bytes, name: str):
         for member in src.getmembers():
             if is_data:
                 norm = _norm_name(member.name)
-                # 动态迁移：DynamicLibraries 直接子级的 tweak dylib / 同名 filter plist。
+                # 双路径兼容（v10.2）：K2gecamen 等成熟插件把 dylib/plist 放在
+                # 旧路径 var/jb/Library/MobileSubstrate/DynamicLibraries/。
+                # NathanLR v2 / Bootstrap 2.0 的守护进程注入可能只扫描旧路径，
+                # 而 ElleKit 主线只扫描 TweakInject —— 因此迁移的同时保留旧路径副本。
+                # 同类名双加载会被 ObjC runtime 去重（同名类只生效一份），
+                # 且 install 走 dispatch_once，双实例不产生双份行为。
                 if norm.startswith(DYN_DIR):
                     base = norm[len(DYN_DIR):]
                     if "/" not in base and (base.endswith(".dylib") or base.endswith(".plist")):
-                        new_name = TWEAK_DIR + base
-                        member.name = new_name
-                        moved.append("%s -> %s" % (norm, new_name))
+                        # 双路径：TweakInject 写一份副本，成员本身保留旧路径
+                        fobj = src.extractfile(member)
+                        twin = tarfile.TarInfo(name=TWEAK_DIR + base)
+                        twin.size = member.size
+                        twin.mode = member.mode
+                        twin.uid = twin.gid = 0
+                        twin.uname = twin.gname = "root"
+                        twin.mtime = 0
+                        dst.addfile(twin, fobj)
+                        moved.append(base + " -> TweakInject/" + base + "（双路径副本）")
             else:
                 # control.tar：丢弃已有 postinst（若 Theos 生成过），稍后统一注入我们的版本。
                 if _norm_name(member.name) in ("postinst", "DEBIAN/postinst"):
