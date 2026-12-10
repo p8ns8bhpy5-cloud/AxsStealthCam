@@ -34,6 +34,7 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
 @property (nonatomic, assign) BOOL tearingDown;      // 正在主动拆除，放行 stopRunning
 @property (nonatomic, strong) NSURL *lastPhotoURL;
 @property (nonatomic, strong) NSURL *currentVideoURL;
+@property (nonatomic, strong) NSMutableArray<NSURL *> *videoSegments; // 录像分段（中断续录用）
 @property (nonatomic, strong) AVCaptureSessionPreset forcedPreset; // 降级尝试时临时覆盖画质
 @end
 
@@ -63,6 +64,11 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
                                                  selector:@selector(axs_stealthcam_sessionInterrupted:)
                                                      name:AVCaptureSessionWasInterruptedNotification
                                                    object:nil];
+        // v13：打断结束后自动续录（对标 SneakyCam 的中断恢复机制）。
+        [[NSNotificationCenter defaultCenter] addObserver:self
+                                                 selector:@selector(axs_stealthcam_sessionInterruptionEnded:)
+                                                     name:AVCaptureSessionInterruptionEndedNotification
+                                                   object:nil];
         // 震动器不在单例创建时构造（安装可能在 SpringBoard 启动早期触发），
         // 改为首次使用时在主线程惰性创建，避免注入阶段触碰 UIKit。
     }
@@ -88,6 +94,33 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
     // 4=音频不可恢复中断 5=其他后台应用优先占用。落日志可定位"被谁/为何打断"。
     NSNumber *reason = note.userInfo[AVCaptureSessionInterruptionReasonKey];
     axs_stealthcam_log(@"[session] 会话被打断: reason=%@ userInfo=%@", reason, note.userInfo);
+    if (self.axs_stealthcam_isVideoRecording) {
+        axs_stealthcam_log(@"[video] 录像中被系统打断——分段已保留，等待中断结束自动续录");
+    }
+}
+
+// v13：中断结束 → 续录新分段（电影输出已被系统自动收尾，会话若仍 running 直接续）。
+- (void)axs_stealthcam_sessionInterruptionEnded:(NSNotification *)note {
+    AVCaptureSession *session = note.object;
+    if (![self axs_stealthcam_ownsSession:session]) return;
+    axs_stealthcam_log(@"[session] 会话中断结束");
+    dispatch_async(self.sessionQueue, ^{
+        if (!self.axs_stealthcam_isVideoRecording || !self.session || !self.movieOutput) return;
+        if (self.movieOutput.isRecording) return;   // 已在录制，无需续
+        if (!self.session.isRunning) {
+            [self.session startRunning];
+        }
+        if (self.session.isRunning) {
+            NSURL *url = [self outputURLForType:@"video" ext:@"mov"];
+            [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
+            [self.videoSegments addObject:url];
+            axs_stealthcam_log(@"[video] 中断结束，续录分段 %lu: %@",
+                (unsigned long)self.videoSegments.count, url.path);
+            [self broadcastState];
+        } else {
+            axs_stealthcam_log(@"[video] 中断结束但会话无法重新 running，等待下次触发");
+        }
+    });
 }
 
 #pragma mark - 配置读取
@@ -594,6 +627,7 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
 
     NSURL *url = [self outputURLForType:@"video" ext:@"mov"];
     self.currentVideoURL = url;
+    self.videoSegments = [NSMutableArray arrayWithObject:url];
     [self.movieOutput startRecordingToOutputFileURL:url recordingDelegate:self];
     self.axs_stealthcam_isVideoRecording = YES;
     axs_stealthcam_log(@"[video] 开始录制: %@", url.path);
@@ -608,7 +642,19 @@ static void axs_stealthcam_chownToMobile(NSString *path) {
     }
     self.axs_stealthcam_isVideoRecording = NO;
     [self disableTorchForDevice:self.videoInput.device];
-    if (self.movieOutput.isRecording) [self.movieOutput stopRecording];
+    if (self.movieOutput.isRecording) {
+        [self.movieOutput stopRecording];
+    } else if (self.videoSegments.count > 0) {
+        // 录像曾被系统打断、输出已自动收尾（不会再有 delegate 回调）：直接分段收尾。
+        axs_stealthcam_log(@"[video] 停止请求到达时无活动录制，直接收尾 %lu 个分段",
+            (unsigned long)self.videoSegments.count);
+        dispatch_async(self.sessionQueue, ^{
+            [self finalizeVideoSegments];
+        });
+        [self fireHaptic];
+        [self broadcastState];
+        return;
+    }
     axs_stealthcam_log(@"[video] 停止录制，等待文件收尾");
     [self fireHaptic];
     [self broadcastState];
@@ -823,14 +869,100 @@ didFinishRecordingToOutputFileAtURL:(NSURL *)outputFileURL
                 error:(NSError *)error {
     if (error) {
         axs_stealthcam_log(@"[video] 录制结束带错误: %@", error.localizedDescription);
-    } else {
-        axs_stealthcam_chownToMobile(outputFileURL.path);  // 归还文件给 mobile 用户
-        axs_stealthcam_log(@"[video] 文件已完成: %@", outputFileURL.path);
-        [self saveVideoToLibrary:outputFileURL];
     }
+    axs_stealthcam_chownToMobile(outputFileURL.path);
+    axs_stealthcam_log(@"[video] 文件已完成: %@", outputFileURL.path);
+
+    if (self.axs_stealthcam_isVideoRecording) {
+        // 录像期望仍在 → 这是系统打断导致的自动收尾：保留分段，等中断结束续录。
+        if (!self.videoSegments) self.videoSegments = [NSMutableArray array];
+        [self.videoSegments addObject:outputFileURL];
+        axs_stealthcam_log(@"[video] 分段已保留（共 %lu 段），等待中断结束后续录",
+            (unsigned long)self.videoSegments.count);
+        return;  // 不拆会话：续录还要用
+    }
+    [self.videoSegments addObject:outputFileURL];
     dispatch_async(self.sessionQueue, ^{
-        [self teardownSession];
+        [self finalizeVideoSegments];
     });
+}
+
+// v13：收尾——单段直接入库；多段用 AVMutableComposition 直通合并后再入库
+// （对标 SneakyCam 的 mergeVideoSegments：Passthrough 不重编码、无损拼接）。
+- (void)finalizeVideoSegments {
+    NSArray<NSURL *> *segments = self.videoSegments ?: @[];
+    self.videoSegments = nil;
+    NSURL *first = segments.firstObject;
+
+    if (segments.count <= 1) {
+        if (first) {
+            axs_stealthcam_log(@"[video] 单段收尾: %@", first.path);
+            [self saveVideoToLibrary:first];
+        }
+        [self teardownSession];
+        return;
+    }
+
+    axs_stealthcam_log(@"[video] 开始合并 %lu 个分段（直通、不重编码）",
+        (unsigned long)segments.count);
+    AVMutableComposition *composition = [AVMutableComposition composition];
+    for (NSString *mediaType in @[AVMediaTypeVideo, AVMediaTypeAudio]) {
+        AVMutableCompositionTrack *track =
+            [composition addMutableTrackWithMediaType:mediaType
+                                     preferredTrackID:kCMPersistentTrackID_Invalid];
+        if (!track) continue;
+        CMTime cursor = kCMTimeZero;
+        for (NSURL *seg in segments) {
+            AVURLAsset *asset = [AVURLAsset URLAssetWithURL:seg options:nil];
+            NSArray<AVAssetTrack *> *assetTracks = [asset tracksWithMediaType:mediaType];
+            if (assetTracks.count == 0) continue;
+            NSError *insertError = nil;
+            BOOL ok = [track insertTimeRange:CMTimeRangeMake(kCMTimeZero, asset.duration)
+                                     ofTrack:assetTracks.firstObject
+                                      atTime:cursor
+                                       error:&insertError];
+            if (!ok) {
+                axs_stealthcam_log(@"[video] 分段 %@ 的%@轨插入失败: %@",
+                    seg.lastPathComponent, mediaType, insertError.localizedDescription);
+            }
+            cursor = CMTimeAdd(cursor, asset.duration);
+        }
+    }
+
+    NSURL *mergedURL = [self outputURLForType:@"video" ext:@"mov"];
+    AVAssetExportSession *exporter =
+        [AVAssetExportSession exportSessionWithAsset:composition
+                                          presetName:AVAssetExportPresetPassthrough];
+    if (!exporter) {
+        axs_stealthcam_log(@"[video] ✘ 创建导出会话失败，降级保存首段");
+        [self saveVideoToLibrary:first];
+        [self teardownSession];
+        return;
+    }
+    exporter.outputURL = mergedURL;
+    exporter.outputFileType = AVFileTypeQuickTimeMovie;
+    __weak typeof(self) weakSelf = self;
+    [exporter exportAsynchronouslyWithCompletionHandler:^{
+        __strong typeof(weakSelf) self = weakSelf;
+        dispatch_async(self.sessionQueue, ^{
+            if (exporter.status == AVAssetExportSessionStatusCompleted) {
+                axs_stealthcam_chownToMobile(mergedURL.path);
+                axs_stealthcam_log(@"[video] ✔ 分段合并完成: %@ (%lu bytes)",
+                    mergedURL.path, (unsigned long)[[NSFileManager defaultManager]
+                        attributesOfItemAtPath:mergedURL.path error:nil].fileSize);
+                [self saveVideoToLibrary:mergedURL];
+            } else {
+                axs_stealthcam_log(@"[video] ✘ 分段合并失败 status=%ld error=%@，降级保存首段",
+                    (long)exporter.status, exporter.error.localizedDescription);
+                [self saveVideoToLibrary:first];
+            }
+            NSFileManager *fm = [NSFileManager defaultManager];
+            for (NSURL *seg in segments) {
+                [fm removeItemAtURL:seg error:nil];
+            }
+            [self teardownSession];
+        });
+    }];
 }
 
 #pragma mark - AVAudioRecorderDelegate

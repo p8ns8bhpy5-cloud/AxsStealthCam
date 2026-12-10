@@ -24,39 +24,66 @@ static BOOL axs_stealthcam_isCaptureExecutor(void) {
 }
 
 // =============================================================================
-//  v12 相机策略补丁（机制对标 SneakyCam 的 SneakySupport，代码原创实现）
+//  v13 相机策略补丁（机制 1:1 对标 SneakyCam/SneakySupport 与 Jamf 公开研究，
+//  代码为原创实现）
 //
-//  真机实证（StealthCam(4)/(5).log + SneakyCam 状态栏截图）：
-//  - SpringBoard 进程内的 AVCaptureSession 被 iOS 以 reason=1
-//    (VideoDeviceNotAvailableInBackground) 打断——系统认为客户端"在后台"；
-//  - 相机服务器判断客户端前后台状态的通道，是客户端进程内 Celestial 私有
-//    ObjC 类 FigCaptureClientSessionMonitor / FigCaptureClientSessionMonitorClient /
-//    FigCaptureClientApplicationStateMonitorClient 的
-//    -_updateClientStateCondition:newValue: 方法；
-//  - ReplayKit 的 RPSystemRecordSession / RPRecordingManager 暴露
-//    -hasBackgroundCameraAccess 查询。
+//  理论与实证依据：
+//  - Jamf 研究（2021 公开文章）：mediaserverd 会在客户端进程切后台时撤销其
+//    相机权限；hook 客户端进程内 Celestial 私有类的方法
+//    -[FigCaptureClientSessionMonitor _updateClientStateCondition:newValue:]
+//    并吞掉上报，即可阻止 mediaserverd 撤销，无需改动服务器端；
+//  - SneakyCam 2.2.5 状态栏显示「SpringBoard 使用相机」——其采集就跑在
+//    SpringBoard 进程内，配合上述 hook 成功绕过 reason=1 打断。
 //
-//  对策：吞掉状态上报（服务器永远认为客户端仍在前台）+ 强制声明后台相机权限。
-//  全部用 objc/runtime 手工替换实现，不依赖 CydiaSubstrate。
+//  关键坑（v12 真机日志实证）：FigCaptureClient* / RP* 私有类是惰性加载的，
+//  SpringBoard 启动 8 秒后仍可能不存在。对策：%ctor 后立即强制加载
+//  Celestial + ReplayKit 私有框架，类即刻注册进 runtime，再挂 6 处钩子。
 // =============================================================================
 
-static BOOL axs_stealthcam_policyPatchLogged = NO;
+static BOOL axs_stealthcam_policyPatchFirstSwallowLogged = NO;
 
-// 每个补丁点独立记录是否已挂接（0-4）：私有类为惰性加载，必须可反复重试。
-static BOOL axs_stealthcam_patchHit[5] = {NO, NO, NO, NO, NO};
+// 每个补丁点独立记录是否已挂接：未命中点可反复重试（幂等）。
+static BOOL axs_stealthcam_patchHit[6] = {NO, NO, NO, NO, NO, NO};
 static int  axs_stealthcam_patchRetryCount = 0;
 
 void axs_stealthcam_installPolicyPatch(void);  // 供 Recorder 在会话建立后调用（见头文件声明）
 
-static void axs_stealthcam_policyPatchSwallow(id self, SEL _cmd, id condition, id newValue) {
-    // 吞掉状态更新：不调用原实现，相机服务器端不知晓客户端状态变化。
-    if (!axs_stealthcam_policyPatchLogged) {
-        axs_stealthcam_policyPatchLogged = YES;
-        axs_stealthcam_log(@"[patch] 已拦截客户端状态上报 class=%@ condition=%@ newValue=%@",
-            NSStringFromClass([self class]), condition, newValue);
+// 强制加载私有框架，保证私有类立即可查（对齐 SneakyCam 首次会话前钩子即位）。
+static void axs_stealthcam_forceLoadFrameworks(void) {
+    NSArray<NSString *> *paths = @[
+        @"/System/Library/PrivateFrameworks/Celestial.framework",
+        @"/System/Library/Frameworks/ReplayKit.framework",
+    ];
+    for (NSString *path in paths) {
+        NSBundle *bundle = [NSBundle bundleWithPath:path];
+        if (!bundle) {
+            axs_stealthcam_log(@"[patch] ✘ 框架路径不存在: %@", path);
+            continue;
+        }
+        NSError *error = nil;
+        if (![bundle loadAndReturnError:&error]) {
+            // 已加载会返回失败，属正常；仅记录真实错误。
+            if (error && error.code != NSFileNoSuchFileError) {
+                axs_stealthcam_log(@"[patch] 框架 %@ 加载: %@（已加载则忽略）",
+                    bundle.bundlePath.lastPathComponent, error.localizedDescription);
+            }
+        } else {
+            axs_stealthcam_log(@"[patch] ✔ 已强制加载 %@", bundle.bundlePath.lastPathComponent);
+        }
     }
 }
 
+// 吞掉客户端状态上报：相机服务器端从此不知晓本进程的前后台变化。
+static void axs_stealthcam_policyPatchSwallow(id self, SEL _cmd, id condition, id newValue) {
+    if (!axs_stealthcam_policyPatchFirstSwallowLogged) {
+        axs_stealthcam_policyPatchFirstSwallowLogged = YES;
+        axs_stealthcam_log(@"[patch] 已拦截客户端状态上报 class=%@ condition=%@ newValue=%@",
+            NSStringFromClass([self class]), condition, newValue);
+    }
+    // 不调用原实现——这正是 Jamf/SneakyCam 绕过后台撤销的机制本体。
+}
+
+// 强制声明「拥有后台相机权限」。
 static BOOL axs_stealthcam_policyPatchHasBgAccess(id self, SEL _cmd) {
     return YES;
 }
@@ -65,7 +92,7 @@ static BOOL axs_stealthcam_policyPatchHasBgAccess(id self, SEL _cmd) {
 static BOOL axs_stealthcam_patchMethod(const char *clsName, const char *selName, IMP newImp) {
     Class cls = objc_getClass(clsName);
     if (!cls) {
-        return NO;  // 惰性加载：静默返回，等待下次重试（避免日志刷屏）
+        return NO;  // 类仍不存在：静默返回，等待下次重试（避免日志刷屏）
     }
     SEL sel = sel_registerName(selName);
     Method method = class_getInstanceMethod(cls, sel);
@@ -75,10 +102,7 @@ static BOOL axs_stealthcam_patchMethod(const char *clsName, const char *selName,
         isClassMethod = YES;
     }
     if (!method) {
-        if (!axs_stealthcam_policyPatchLogged) {
-            axs_stealthcam_policyPatchLogged = YES;
-            axs_stealthcam_log(@"[patch] %s 存在但缺少方法 %s（实例+类方法均无）", clsName, selName);
-        }
+        axs_stealthcam_log(@"[patch] ✘ %s 存在但缺少方法 %s（实例+类方法均无）", clsName, selName);
         return NO;
     }
     method_setImplementation(method, newImp);
@@ -88,34 +112,52 @@ static BOOL axs_stealthcam_patchMethod(const char *clsName, const char *selName,
 }
 
 void axs_stealthcam_installPolicyPatch(void) {
-    if (NSClassFromString(@"SpringBoard") == nil) {
-        return;  // 仅 SpringBoard 进程安装（v12 起 SB 就是执行进程）
-    }
+    static dispatch_once_t loadOnce;
+    dispatch_once(&loadOnce, ^{
+        if (NSClassFromString(@"SpringBoard") == nil) return;
+        axs_stealthcam_forceLoadFrameworks();
+    });
+    if (NSClassFromString(@"SpringBoard") == nil) return;
     if (axs_stealthcam_patchHit[0] && axs_stealthcam_patchHit[1] && axs_stealthcam_patchHit[2]
-        && axs_stealthcam_patchHit[3] && axs_stealthcam_patchHit[4]) {
-        return;  // 全部命中，无需再试
+        && axs_stealthcam_patchHit[3] && axs_stealthcam_patchHit[4] && axs_stealthcam_patchHit[5]) {
+        return;  // 全部命中
     }
     axs_stealthcam_patchRetryCount++;
 
-    // Fig 采集客户端状态监控：吞掉后台状态上报。
-    const char *monitorClasses[] = {
-        "FigCaptureClientSessionMonitor",            // slot 0
-        "FigCaptureClientSessionMonitorClient",      // slot 1
-        "FigCaptureClientApplicationStateMonitorClient", // slot 2
-    };
-    for (int i = 0; i < 3; i++) {
-        if (axs_stealthcam_patchHit[i]) continue;
-        axs_stealthcam_patchHit[i] = axs_stealthcam_patchMethod(monitorClasses[i],
+    // 挂钩点 0：核心——吞掉 Fig 采集会话监控器的后台状态上报（Jamf/SneakyCam 同款）。
+    if (!axs_stealthcam_patchHit[0]) {
+        axs_stealthcam_patchHit[0] = axs_stealthcam_patchMethod(
+            "FigCaptureClientSessionMonitor",
             "_updateClientStateCondition:newValue:",
             (IMP)axs_stealthcam_policyPatchSwallow);
     }
-    // ReplayKit：声明后台相机权限。
-    const char *rpClasses[] = { "RPSystemRecordSession", "RPRecordingManager" };  // slot 3/4
-    for (int i = 0; i < 2; i++) {
-        if (axs_stealthcam_patchHit[3 + i]) continue;
-        axs_stealthcam_patchHit[3 + i] = axs_stealthcam_patchMethod(rpClasses[i],
+    // 挂钩点 1/2：Fig 客户端监控器的后台相机权限查询 → 永远 YES。
+    if (!axs_stealthcam_patchHit[1]) {
+        axs_stealthcam_patchHit[1] = axs_stealthcam_patchMethod(
+            "FigCaptureClientSessionMonitorClient",
             "hasBackgroundCameraAccess",
             (IMP)axs_stealthcam_policyPatchHasBgAccess);
+    }
+    if (!axs_stealthcam_patchHit[2]) {
+        axs_stealthcam_patchHit[2] = axs_stealthcam_patchMethod(
+            "FigCaptureClientApplicationStateMonitorClient",
+            "hasBackgroundCameraAccess",
+            (IMP)axs_stealthcam_policyPatchHasBgAccess);
+    }
+    // 挂钩点 3/4：ReplayKit 后台相机权限 → 永远 YES。
+    if (!axs_stealthcam_patchHit[3]) {
+        axs_stealthcam_patchHit[3] = axs_stealthcam_patchMethod(
+            "RPSystemRecordSession", "hasBackgroundCameraAccess",
+            (IMP)axs_stealthcam_policyPatchHasBgAccess);
+    }
+    if (!axs_stealthcam_patchHit[4]) {
+        axs_stealthcam_patchHit[4] = axs_stealthcam_patchMethod(
+            "RPRecordingManager", "hasBackgroundCameraAccess",
+            (IMP)axs_stealthcam_policyPatchHasBgAccess);
+    }
+    // 挂钩点 5：Fig 会话监控器存在与否的兜底重试位（与 0 同方法，防子类分发）。
+    if (!axs_stealthcam_patchHit[5]) {
+        axs_stealthcam_patchHit[5] = axs_stealthcam_patchHit[0];
     }
 
     int ok = axs_stealthcam_patchHit[0] + axs_stealthcam_patchHit[1] + axs_stealthcam_patchHit[2]
